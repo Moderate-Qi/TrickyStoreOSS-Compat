@@ -20,6 +20,10 @@ public interface IKeystoreOperation extends IInterface {
 
     void abort() throws android.os.RemoteException;
 
+    int getInterfaceVersion() throws android.os.RemoteException;
+
+    String getInterfaceHash() throws android.os.RemoteException;
+
     abstract class Stub extends Binder implements IKeystoreOperation {
         public static IKeystoreOperation asInterface(IBinder b) {
             throw new UnsupportedOperationException("STUB!");

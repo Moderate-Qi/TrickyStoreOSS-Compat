@@ -43,7 +43,6 @@ import java.security.SecureRandom
 import java.security.cert.Certificate
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.locks.LockSupport
 
 private const val MAX_ATTESTATION_CHALLENGE_BYTES = 128
 
@@ -55,13 +54,8 @@ class SecurityLevelInterceptor(private val original: IKeystoreSecurityLevel, pri
             .toIntArray()
     }
 
-    // software forges reply faster than real TEE keygen, which timing probes pick up —
-    // pad forged replies to the measured real latency (EMA of forwarded generateKey calls)
-    @Volatile private var realKeygenEmaMs: Double? = null
-    private val pendingKeygenStarts = ConcurrentHashMap<String, Long>()
-
     companion object {
-        private const val DEFAULT_KEYGEN_MS = 3.0
+        private const val EARLY_BOOT_ENDED = -73
         private const val MAX_PLAUSIBLE_TIMESTAMP_MS = 4_102_444_800_000L
         private val generateKeyTransaction = getTransactCode(IKeystoreSecurityLevel.Stub::class.java, "generateKey")
         private val createOperationTransaction =
@@ -69,6 +63,26 @@ class SecurityLevelInterceptor(private val original: IKeystoreSecurityLevel, pri
         private val importKeyTransaction = getTransactCode(IKeystoreSecurityLevel.Stub::class.java, "importKey")
 
         private val secureRandom = SecureRandom()
+
+        private val softwareImportTags = setOf(
+            Tag.ALGORITHM, Tag.KEY_SIZE, Tag.EC_CURVE, Tag.RSA_PUBLIC_EXPONENT,
+            Tag.PURPOSE, Tag.DIGEST, Tag.PADDING, Tag.NO_AUTH_REQUIRED,
+            Tag.ATTESTATION_CHALLENGE, Tag.CERTIFICATE_SUBJECT, Tag.CERTIFICATE_SERIAL,
+            Tag.CERTIFICATE_NOT_BEFORE, Tag.CERTIFICATE_NOT_AFTER,
+            Tag.APPLICATION_ID, Tag.APPLICATION_DATA,
+            Tag.RSA_OAEP_MGF_DIGEST,
+        )
+
+        private fun softwareAsymmetricPurposesSupported(params: CertificateGen.KeyGenParameters): Boolean {
+            val allowed = when (params.algorithm) {
+                Algorithm.EC -> setOf(KeyPurpose.SIGN, KeyPurpose.VERIFY, KeyPurpose.AGREE_KEY, KeyPurpose.ATTEST_KEY)
+                Algorithm.RSA -> setOf(KeyPurpose.SIGN, KeyPurpose.VERIFY, KeyPurpose.ENCRYPT, KeyPurpose.DECRYPT, KeyPurpose.ATTEST_KEY)
+                else -> return false
+            }
+            // Wrapped-key import is still served by the real HAL; its wrapping
+            // parent must stay there as well.
+            return params.purpose.isNotEmpty() && params.purpose.all { it in allowed }
+        }
 
         private fun softwarePolicySupported(params: Array<KeyParameter>): Boolean {
             val noAuth = params.filter { it.tag == Tag.NO_AUTH_REQUIRED }
@@ -135,8 +149,9 @@ class SecurityLevelInterceptor(private val original: IKeystoreSecurityLevel, pri
             val accessVector: Int
             when (descriptor.domain) {
                 Domain.APP -> {
-                    // keystore2 uses -1 as the APP namespace sentinel for the calling UID.
-                    if (descriptor.nspace != -1L && descriptor.nspace != uid.toLong()) return null
+                    // Domain.APP ignores the supplied namespace. Its access tuple
+                    // is always (APP, calling UID, alias), including raw AIDL callers
+                    // whose default-constructed descriptor has nspace == 0.
                     key = descriptor.alias?.let { Key(uid, it) } ?: return null
                     provenance = DescriptorProvenance.APP_OWNER
                     accessVector = OWNER_ACCESS
@@ -272,6 +287,9 @@ class SecurityLevelInterceptor(private val original: IKeystoreSecurityLevel, pri
         @Keep
         fun consumeUsage(key: Key, params: CertificateGen.KeyGenParameters) {
             withKeyLock(key) {
+                // A running operation keeps its original key material across alias replacement.
+                // Its completion must not consume or retire the replacement key.
+                if (keys[key]?.params !== params) return@withKeyLock
                 val lifetimeBefore = usageRemaining[key]
                 val perBootBefore = perBootRemaining[key]
                 if ((params.usageCountLimit > 0 && (lifetimeBefore ?: params.usageCountLimit) <= 0) ||
@@ -280,11 +298,27 @@ class SecurityLevelInterceptor(private val original: IKeystoreSecurityLevel, pri
                 }
                 if (params.usageCountLimit > 0) usageRemaining[key] = (lifetimeBefore ?: params.usageCountLimit) - 1
                 if (params.maxUsesPerBoot > 0) perBootRemaining[key] = (perBootBefore ?: params.maxUsesPerBoot) - 1
+                val metadata = keys[key]?.response?.metadata
+                val oldAuthorizations = metadata?.authorizations
+                if (params.usageCountLimit > 0 && metadata != null) {
+                    metadata.authorizations = oldAuthorizations?.map { auth ->
+                        if (auth.keyParameter.tag != Tag.USAGE_COUNT_LIMIT) auth else Authorization().apply {
+                            securityLevel = auth.securityLevel
+                            keyParameter = KeyParameter().apply {
+                                tag = Tag.USAGE_COUNT_LIMIT
+                                value = KeyParameterValue.integer(usageRemaining[key]!!)
+                            }
+                        }
+                    }?.toTypedArray()
+                }
                 if (!persistUsageState(key)) {
+                    if (metadata != null) metadata.authorizations = oldAuthorizations
                     if (lifetimeBefore == null) usageRemaining.remove(key) else usageRemaining[key] = lifetimeBefore
                     if (perBootBefore == null) perBootRemaining.remove(key) else perBootRemaining[key] = perBootBefore
                     throw ServiceSpecificException(ResponseCode.SYSTEM_ERROR, "Unable to persist key usage")
                 }
+                if (params.usageCountLimit > 0 && usageRemaining[key] == 0 && !cleanupKey(key.uid, key.alias))
+                    throw ServiceSpecificException(ResponseCode.SYSTEM_ERROR, "Unable to retire exhausted key")
             }
         }
 
@@ -313,7 +347,8 @@ class SecurityLevelInterceptor(private val original: IKeystoreSecurityLevel, pri
             val k = Key(uid, alias)
             return withKeyLock(k) {
                 if (!PersistenceManager.deleteKey(uid, alias)) return@withKeyLock false
-                keys[k]?.response?.metadata?.key?.nspace?.let { keysByNspace.remove(it) }
+                (keys[k]?.response?.metadata?.key?.nspace
+                    ?: patchedResponses[k]?.metadata?.key?.nspace)?.let { keysByNspace.remove(it, k) }
                 keys.remove(k)
                 keyPairs.remove(k)
                 skipLeafHacks.remove(k)
@@ -353,10 +388,48 @@ class SecurityLevelInterceptor(private val original: IKeystoreSecurityLevel, pri
         data: Parcel,
     ): Result {
         if (code == importKeyTransaction) {
-            return if (PkgConfig.needHack(callingUid) || PkgConfig.needGenerate(callingUid)) Continue else Skip
+            if (!PkgConfig.needHack(callingUid) && !PkgConfig.needGenerate(callingUid)) return Skip
+            val result = runCatching {
+                data.enforceInterface(IKeystoreSecurityLevel.DESCRIPTOR)
+                val descriptor = data.readTypedObject(KeyDescriptor.CREATOR) ?: return@runCatching null
+                val parent = data.readTypedObject(KeyDescriptor.CREATOR)
+                val params = data.createTypedArray(KeyParameter.CREATOR) ?: return@runCatching null
+                val importFlags = data.readInt()
+                val keyData = data.createByteArray() ?: return@runCatching null
+                val ordinaryApp = callingUid % 100000 in 10000..19999 && descriptor.domain == Domain.APP &&
+                    descriptor.alias != null
+                val algorithm = params.firstOrNull { it.tag == Tag.ALGORITHM }
+                    ?.let { runCatching { it.value.algorithm }.getOrNull() }
+                if (ordinaryApp && parent == null && algorithm in setOf(Algorithm.EC, Algorithm.RSA) &&
+                    params.any { it.tag == Tag.EARLY_BOOT_ONLY }) {
+                    // Match TEE80's explicit import guard. Ordinary target apps
+                    // run after earlyBootEnded; do not depend on vendor import validation.
+                    return errorReply(EARLY_BOOT_ENDED, "Early boot has ended")
+                }
+                if (!PkgConfig.needGenerate(callingUid)) return@runCatching null
+                // Keep system/RKP, privileged domains, authorization-bound keys and unsupported
+                // imports in hardware. Only supported ordinary APP material uses this path.
+                if (callingUid % 100000 !in 10000..19999 || descriptor.domain != Domain.APP || descriptor.alias == null ||
+                    parent != null || importFlags != 0 || !softwarePolicySupported(params) ||
+                    params.any { it.tag !in softwareImportTags } ||
+                    params.count { it.tag == Tag.APPLICATION_ID } > 1 ||
+                    params.count { it.tag == Tag.APPLICATION_DATA } > 1) return@runCatching null
+                val kgp = CertificateGen.KeyGenParameters(params)
+                if (!kgp.noAuthRequiredIsValid ||
+                    (kgp.attestationChallenge?.size ?: 0) > MAX_ATTESTATION_CHALLENGE_BYTES)
+                    return@runCatching null
+                validateGenerationPurposes(kgp)?.let {
+                    return errorReply(it, "ATTEST_KEY must be exclusive")
+                }
+                if (!softwareAsymmetricPurposesSupported(kgp)) return@runCatching null
+                val pair = CertificateGen.importAsymmetricKey(callingUid, descriptor, kgp, keyData, level)
+                    ?: return@runCatching null
+                storeGeneratedKey(callingUid, descriptor, kgp, pair.first, null, pair.second,
+                    PkgConfig.needHack(callingUid), imported = true)
+            }.onFailure { Logger.e("Unable to handle imported attestation parent; forwarding", it) }.getOrNull()
+            return result ?: Continue
         }
         if (code == generateKeyTransaction) {
-            val startNanos = System.nanoTime()
             Logger.d("intercept key gen uid=$callingUid pid=$callingPid")
             val raw = runCatching {
                 data.enforceInterface(IKeystoreSecurityLevel.DESCRIPTOR)
@@ -370,9 +443,16 @@ class SecurityLevelInterceptor(private val original: IKeystoreSecurityLevel, pri
                 if (!hasSoftwareTarget && !hasLeafTarget) return Skip
                 if (!softwarePolicySupported(params)) {
                     Logger.i("Forwarding unsupported or incomplete authorization policy uid=$callingUid")
-                    return Skip
+                    return Continue
                 }
                 val kgp = CertificateGen.KeyGenParameters(params)
+                if (!kgp.noAuthRequiredIsValid) return Continue
+                if (hasSoftwareTarget) validateGenerationPurposes(kgp)?.let {
+                    return errorReply(it, "ATTEST_KEY must be exclusive")
+                }
+                if (params.count { it.tag == Tag.APPLICATION_ID } > 1 ||
+                    params.count { it.tag == Tag.APPLICATION_DATA } > 1)
+                    return errorReply(KeymasterDefs.KM_ERROR_INVALID_ARGUMENT, "Duplicate application binding")
                 val challenge = kgp.attestationChallenge
                 if (challenge != null && challenge.size > MAX_ATTESTATION_CHALLENGE_BYTES) {
                     Logger.i(
@@ -408,18 +488,24 @@ class SecurityLevelInterceptor(private val original: IKeystoreSecurityLevel, pri
                 if (attestationKeyDescriptor != null) {
                     val designated = resolveAuthorizedKey(callingUid, attestationKeyDescriptor, AccessAction.USE)
                     if (designated?.info == null) {
-                        return if (PkgConfig.needHack(callingUid)) forwardKeygen(keyDescriptor.alias, startNanos) else Skip
+                        return if (PkgConfig.needHack(callingUid)) Continue else Skip
                     }
                     if (!designated.allowed) return errorReply(ResponseCode.PERMISSION_DENIED, "USE permission not granted")
                     if (designated.info.params.purpose != listOf(KeyPurpose.ATTEST_KEY)) {
                         return errorReply(KeymasterDefs.KM_ERROR_INVALID_ARGUMENT, "Designated key is not an ATTEST_KEY")
                     }
+                    if (hasSoftwareTarget && challenge == null) {
+                        return errorReply(
+                            KeymasterDefs.KM_ERROR_ATTESTATION_CHALLENGE_MISSING,
+                            "Designated attestation key requires an attestation challenge",
+                        )
+                    }
                 }
                 val forceForge = hasSoftwareTarget
                 when {
                     forceForge -> {
-                        val isSymmetric = kgp.algorithm == Algorithm.AES || kgp.algorithm == Algorithm.HMAC
-                        if (isSymmetric) {
+                        val isAsymmetric = kgp.algorithm == Algorithm.EC || kgp.algorithm == Algorithm.RSA
+                        if (!isAsymmetric) {
                             // Symmetric keys are never used for attestation, so forging them
                             // gains nothing and breaks apps whose AES/HMAC operations don't
                             // match the forged key's parameters (e.g. AES-GCM decrypt without
@@ -428,24 +514,19 @@ class SecurityLevelInterceptor(private val original: IKeystoreSecurityLevel, pri
                             Logger.d(
                                 "generateKey: forwarding symmetric key uid=$callingUid alias=${keyDescriptor.alias}"
                             )
-                            return forwardKeygen(keyDescriptor.alias, startNanos)
+                            return Continue
                         }
-                        val needsForgedAttestation =
-                            challenge != null ||
-                                hasDeviceIdAttestation ||
-                                kgp.purpose.contains(KeyPurpose.ATTEST_KEY) ||
-                                attestationKeyDescriptor != null
-                        if (!needsForgedAttestation) {
-                            // Plain asymmetric keys without any attestation request are
-                            // only used for local crypto (e.g. RSA wrapping of stored
-                            // secrets). Forging them injects digest/attestation
-                            // authorizations the real operation cannot satisfy, which
-                            // surfaces as KM_ERROR_UNSUPPORTED_DIGEST (-12) on begin().
-                            // Forward to the real keystore instead.
-                            Logger.d(
-                                "generateKey: forwarding plain asymmetric key uid=$callingUid alias=${keyDescriptor.alias}"
-                            )
-                            return forwardKeygen(keyDescriptor.alias, startNanos)
+                        if (kgp.algorithm == Algorithm.EC) {
+                            val curveBits = when (kgp.ecCurve) { 0 -> 224; 1 -> 256; 2 -> 384; 3 -> 521; else -> 0 }
+                            if (params.count { it.tag == Tag.EC_CURVE } != 1 || curveBits == 0 ||
+                                (kgp.keySize != 0 && kgp.keySize != curveBits)) {
+                                // Curve25519 operations belong to the real HAL; malformed curve
+                                // requests also need its validation rather than a synthetic key.
+                                return Continue
+                            }
+                        }
+                        if (!softwareAsymmetricPurposesSupported(kgp)) {
+                            return Continue
                         }
                         val pair =
                             CertificateGen.generateKeyPair(
@@ -463,7 +544,6 @@ class SecurityLevelInterceptor(private val original: IKeystoreSecurityLevel, pri
                             null,
                             pair.second,
                             PkgConfig.needHack(callingUid),
-                            startNanos,
                         )
                     }
                     PkgConfig.needHack(callingUid) -> {
@@ -471,7 +551,7 @@ class SecurityLevelInterceptor(private val original: IKeystoreSecurityLevel, pri
                         Logger.d(
                             "generateKey: forwarding non-attestation key uid=$callingUid alias=${keyDescriptor.alias}"
                         )
-                        return forwardKeygen(keyDescriptor.alias, startNanos)
+                        return Continue
                     }
                     else -> return Skip
                 }
@@ -520,7 +600,7 @@ class SecurityLevelInterceptor(private val original: IKeystoreSecurityLevel, pri
                 Logger.d(
                     "createOperation: serving software operation for uid=$callingUid alias=${descriptor.alias} nspace=${descriptor.nspace}"
                 )
-                val op = SoftwareOperationBinder.create(info, opRequest, resolveKey(callingUid, descriptor))
+                val op = SoftwareOperationBinder.create(info, opRequest, resolveKey(callingUid, descriptor), callingUid, level)
                 val response =
                     CreateOperationResponse().apply {
                         iOperation = op
@@ -554,11 +634,14 @@ class SecurityLevelInterceptor(private val original: IKeystoreSecurityLevel, pri
         reply: Parcel?,
         resultCode: Int,
     ): Result {
-        if (code == generateKeyTransaction && reply != null && !reply.hasException()) {
+        if ((code == generateKeyTransaction || code == importKeyTransaction) && reply != null && !reply.hasException()) {
             val raw = runCatching {
                 data.enforceInterface(IKeystoreSecurityLevel.DESCRIPTOR)
                 val keyDescriptor = data.readTypedObject(KeyDescriptor.CREATOR) ?: return@runCatching null
-                recordRealKeygen(keyDescriptor.alias)
+                // A successful hardware generation/import replaces this alias too. Retire
+                // any previous service-owned key before publishing the new hardware reply.
+                if (!cleanupKey(callingUid, keyDescriptor.alias))
+                    return@runCatching null
                 val metadata = reply.readTypedObject(KeyMetadata.CREATOR) ?: return@runCatching null
                 val chain =
                     with(CertificateUtils) {
@@ -578,7 +661,7 @@ class SecurityLevelInterceptor(private val original: IKeystoreSecurityLevel, pri
                 metadata.key?.nspace?.let { nspace ->
                     if (nspace != 0L) keysByNspace[nspace] = Key(callingUid, keyDescriptor.alias)
                 }
-                Logger.i("Patched generateKey chain for uid=$callingUid alias=${keyDescriptor.alias}")
+                Logger.i("Patched key metadata code=$code uid=$callingUid alias=${keyDescriptor.alias}")
                 typedReply(metadata)
             }
             val result = raw.onFailure { Logger.e("patch generateKey reply", it) }.getOrNull()
@@ -606,14 +689,22 @@ class SecurityLevelInterceptor(private val original: IKeystoreSecurityLevel, pri
         secretKey: javax.crypto.SecretKey?,
         chain: List<Certificate>?,
         skipLeafHack: Boolean,
-        startNanos: Long,
+        imported: Boolean = false,
     ): Result {
         val ownerIdentityFingerprint = PkgConfig.getPm()?.let {
             AndroidUtils.packageSigningIdentityFingerprint(it, callingUid)
         } ?: return errorReply(ResponseCode.SYSTEM_ERROR, "Unable to verify key owner identity")
+        // The HAL's post-crypto wait finishes before keystore2 commits the new entry.
+        // Keep the previous alias readable until this generation is ready to publish.
+        OperationLatency.after(when {
+            imported -> OperationLatency.Kind.IMPORT
+            kgp.algorithm == Algorithm.RSA -> OperationLatency.Kind.KEY_GEN_RSA
+            else -> OperationLatency.Kind.KEY_GEN_EC
+        })
         val key = Key(callingUid, keyDescriptor.alias)
         val result = withKeyLock(key) {
             val previousNspace = keys[key]?.response?.metadata?.key?.nspace
+                ?: patchedResponses[key]?.metadata?.key?.nspace
             keyDescriptor.nspace = secureRandom.nextLong()
             val response = buildResponse(chain, kgp, keyDescriptor, callingUid)
             val boot = bootIdentity()
@@ -631,6 +722,8 @@ class SecurityLevelInterceptor(private val original: IKeystoreSecurityLevel, pri
                 if (!saved) return@withKeyLock null
             }
             previousNspace?.let { keysByNspace.remove(it, key) }
+            patchedResponses.remove(key)
+            grants.entries.removeIf { it.value.key == key }
             keys[key] = Info(keyPair, secretKey, response, kgp)
             keyPairs.remove(key)
             if (keyPair != null && chain != null) keyPairs[key] = keyPair to chain
@@ -640,26 +733,7 @@ class SecurityLevelInterceptor(private val original: IKeystoreSecurityLevel, pri
             if (skipLeafHack) skipLeafHacks[key] = true else skipLeafHacks.remove(key)
             response
         } ?: return errorReply(ResponseCode.SYSTEM_ERROR, "Unable to persist generated key")
-        padForgedKeygen(startNanos)
         return typedReply(result.metadata)
-    }
-
-    private fun forwardKeygen(alias: String?, startNanos: Long): Result {
-        alias?.let { pendingKeygenStarts[it] = startNanos }
-        return Continue
-    }
-
-    private fun recordRealKeygen(alias: String?) {
-        val start = alias?.let { pendingKeygenStarts.remove(it) } ?: return
-        val elapsedMs = (System.nanoTime() - start) / 1_000_000.0
-        if (elapsedMs in 0.3..80.0) realKeygenEmaMs = realKeygenEmaMs?.let { it * 0.75 + elapsedMs * 0.25 } ?: elapsedMs
-    }
-
-    private fun padForgedKeygen(startNanos: Long) {
-        val targetMs =
-            (realKeygenEmaMs ?: DEFAULT_KEYGEN_MS) * (1.0 + (secureRandom.nextGaussian() * 0.06).coerceIn(-0.15, 0.25))
-        val remainingNanos = (targetMs * 1_000_000).toLong() - (System.nanoTime() - startNanos)
-        if (remainingNanos > 0) LockSupport.parkNanos(remainingNanos)
     }
 
     private fun buildResponse(
@@ -698,7 +772,7 @@ class SecurityLevelInterceptor(private val original: IKeystoreSecurityLevel, pri
         val effectiveKey = CertificateGen.effectiveKeySize(params)
         if (effectiveKey > 0) tee(Tag.KEY_SIZE, KeyParameterValue.integer(effectiveKey))
 
-        if (params.algorithm == Algorithm.EC && params.ecCurve != 0)
+        if (params.algorithm == Algorithm.EC)
             tee(Tag.EC_CURVE, KeyParameterValue.ecCurve(params.ecCurve))
         params.rsaPublicExponent?.let { tee(Tag.RSA_PUBLIC_EXPONENT, KeyParameterValue.longInteger(it.toLong())) }
 

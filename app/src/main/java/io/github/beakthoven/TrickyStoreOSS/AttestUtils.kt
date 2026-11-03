@@ -44,6 +44,8 @@ object AttestUtils {
         val keymasterVersion: Int?,
         val osVersion: Int?,
         val moduleHash: ByteArray?,
+        val vendorPatchLevel: Int? = null,
+        val bootPatchLevel: Int? = null,
     )
 
     enum class ProbeStatus { AVAILABLE, FAILED, UNAVAILABLE }
@@ -258,6 +260,8 @@ object AttestUtils {
             var verifiedBootKey: ByteArray? = null
             var verifiedBootHash: ByteArray? = null
             var osVersion: Int? = null
+            var vendorPatchLevel: Int? = null
+            var bootPatchLevel: Int? = null
             var moduleHash: ByteArray? = null
             ASN1Sequence.getInstance(fields[7]).forEach { item ->
                 val tagged = item as ASN1TaggedObject
@@ -270,6 +274,8 @@ object AttestUtils {
                         }
                     }
                     705 -> osVersion = ASN1Integer.getInstance(tagged.baseObject.toASN1Primitive()).value.toInt()
+                    718 -> vendorPatchLevel = ASN1Integer.getInstance(tagged.baseObject.toASN1Primitive()).value.toInt()
+                    719 -> bootPatchLevel = ASN1Integer.getInstance(tagged.baseObject.toASN1Primitive()).value.toInt()
                 }
             }
             (fields.getOrNull(6) as? ASN1Sequence)?.forEach { item ->
@@ -278,6 +284,6 @@ object AttestUtils {
                     moduleHash = ASN1OctetString.getInstance(tagged.baseObject.toASN1Primitive()).octets
                 }
             }
-            AttestationData(verifiedBootKey, verifiedBootHash, attestVersion, keymasterVersion, osVersion, moduleHash)
+            AttestationData(verifiedBootKey, verifiedBootHash, attestVersion, keymasterVersion, osVersion, moduleHash, vendorPatchLevel, bootPatchLevel)
         }.onFailure { Logger.w("Failed to parse probe attestation (${it.javaClass.simpleName})") }.getOrNull()
 }

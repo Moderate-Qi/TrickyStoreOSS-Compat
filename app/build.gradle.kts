@@ -9,6 +9,7 @@ import java.util.zip.ZipFile
 
 plugins { alias(libs.plugins.android.application) }
 
+
 val gitCommitCount =
     providers
         .exec {
@@ -42,8 +43,8 @@ android {
         applicationId = "io.github.beakthoven.TrickyStoreOSS"
         minSdk = 29
         targetSdk = 37
-        versionCode = gitCommitCount
-        versionName = verName
+        versionCode = 209
+        versionName = "v3.1.0-199-compat.10"
 
         externalNativeBuild {
             cmake {
@@ -71,9 +72,10 @@ android {
         }
     }
     compileOptions {
-        sourceCompatibility = JavaVersion.VERSION_24
-        targetCompatibility = JavaVersion.VERSION_24
+        sourceCompatibility = JavaVersion.VERSION_21
+        targetCompatibility = JavaVersion.VERSION_21
     }
+    
     externalNativeBuild {
         cmake {
             path = file("src/main/cpp/CMakeLists.txt")
@@ -89,6 +91,7 @@ dependencies {
     compileOnly(libs.annotation)
     implementation(libs.org.bouncycastle.bcpkix.jdk18on)
     implementation(libs.org.lsposed.libcxx.libcxx)
+    
 }
 
 androidComponents {
@@ -107,7 +110,7 @@ androidComponents {
 
             doLast {
                 val tempDir = tempModuleDir.get().asFile
-                tempDir.deleteRecursively()
+                // Retain previous build outputs.
                 tempDir.mkdirs()
 
                 sourceDir.walkTopDown()
@@ -165,7 +168,7 @@ androidComponents {
 
         tasks.register<Zip>("zip${capitalized}") {
             dependsOn("prepareModuleFiles${capitalized}")
-            archiveFileName.set("Tricky-Store-OSS-$verName-$gitCommitCount-$gitCommitHash-${capitalized}.zip")
+            archiveFileName.set("TSOSS-3.1.0-199-compat.10-${capitalized}.zip")
             destinationDirectory.set(project.rootDir.resolve("out"))
             from(tempModuleDir)
         }

@@ -1,174 +1,87 @@
-# Tricky Store OSS
+# Tricky Store OSS · 199 兼容增强版
 
-*A trick of Keystore they forgot to hide.*
+以 TS-OSS 199 为基础，完善日常密钥使用、证书管理和 TEE 环境兼容，重点适配 **! 模式**。配合现有 keybox 和目标应用列表使用，覆盖更新继续沿用原配置。
 
-A fully open-source, FOSS alternative to the proprietary [TrickyStore](https://github.com/5ec1cff/TrickyStore) Magisk module.
+基于版本：**v3.1.0-199**。增强维护：[Moderate-Qi](https://github.com/Moderate-Qi)。
 
----
+## 相比原版提升
 
-## Why this exists
+- **完善 TEE 环境隐藏效果。** 围绕密钥生成、读取、操作和恢复，补齐多种应用调用场景。
+- **扩展密钥使用兼容。** 完善生成、导入、签名、解密、应用绑定和授权处理。
+- **统一证书与密钥状态。** 改善证书生成、读取、更新，以及同名密钥替换时的结果一致性。
+- **完善操作生命周期。** 补齐操作完成、中止、长数据输入、使用次数管理和并行操作场景。
+- **加强保存与恢复。** 完善密钥持久化、条目计数、删除及重新读取的配套处理。
+- **补丁日期分别管理。** 支持系统、Vendor、Boot 日期配置及按应用设置，与 PIF 日期模式配合使用。
 
-TrickyStore's author has a track record of [violations and questionable practices](docs/5ec1cff-violations.md)
+## 使用方式
 
-So this is a complete rewrite from scratch, built on:
+1. 从本仓库 Releases 下载 `TSOSS-3.1.0-199-compat.10-arm64.zip`。
+2. 在 SukiSU Ultra 中刷入，沿用自己的 keybox 和目标列表，然后重启。
+3. 使用 TrickyAddon 管理目标应用，新增应用默认选择“生成证书链（!）”。
+4. 日期管理可配合本系列 PIF 日期增强版，在 PIF WebUI 中选择并同步。
 
-- The projects credited in [Acknowledgements](#acknowledgements)
-- Official changelogs and the expected behavior of newer releases
-- Original fixes and features carried over from an earlier fork of the old codebase
+## 实测记录
 
-Licensed under **GPLv3** and it stays that way.
+| 检测器                        | 本人组合环境的实测结果                        |
+| -------------------------- | ---------------------------------- |
+| TEE 检测 Demo 1.7            | 77/77 通过，异常 0                      |
+| Luna 1.4.4.6               | 8/8，可信环境                           |
+| 春秋 Native check-Eros 4.6.2 | Normal                             |
+| Trust Attestor 1.5         | 本地与云端 L0–L3 四层通过，44 项通过            |
+| LingQingDetector V2.2_fix  | 环境正常，TEE 状态正常                      |
+| 密钥认证 1.8.6、2.0.5           | 展示 Google 远程密钥配置与证书链，界面显示引导加载程序已锁定 |
 
----
+以下截图集中展示这一套组合环境下的密钥与证明结果。
 
-## Features
+## 实测环境
 
-- 100% FOSS, no closed-source components
-- Matches the proprietary implementation's behavior and feature set as closely as possible
+小米 14 Ultra，HyperOS 3.0.5.0，Android 16，SukiSU Ultra v4.3.0 / 41131-6（LKM），Zygisk Next 1.5.2（864），LSPosed 2.2.1（7912）。系统原始安全补丁日期为 2025-11-01。
 
-## Requirements
+## 界面与实测截图
 
-- Android 10+
+### TEE 检测 Demo 1.7：77/77 通过
 
----
+<a href="docs/screenshots/tee-demo-17.jpg"><img src="docs/screenshots/tee-demo-17.jpg" alt="TEE 检测 Demo 1.7：77/77 通过" width="360"></a>
 
-## Installation
+### Luna 1.4.4.6：8/8 可信环境
 
-1. Flash the module and reboot
-2. *(Optional)* Place an unrevoked hardware keybox at `/data/adb/tricky_store/keybox.xml` for extended integrity
-3. *(Optional)* Customize target packages in `/data/adb/tricky_store/target.txt`
-4. *(Optional)* Customize the security patch level in `/data/adb/tricky_store/security_patch.txt`
+<a href="docs/screenshots/luna-1446.jpg"><img src="docs/screenshots/luna-1446.jpg" alt="Luna 1.4.4.6：8/8 可信环境" width="360"></a>
 
-All config files take effect immediately — no reboot needed after step 1.
+### Trust Attestor 1.5：本地与云端通过
 
----
+<a href="docs/screenshots/trustattestor-15.jpg"><img src="docs/screenshots/trustattestor-15.jpg" alt="Trust Attestor 1.5：本地与云端通过" width="360"></a>
 
-## Configuration
+### LingQingDetector V2.2_fix：TEE 状态正常
 
-### `keybox.xml`
+<a href="docs/screenshots/lingqingdetector-22.jpg"><img src="docs/screenshots/lingqingdetector-22.jpg" alt="LingQingDetector V2.2_fix：TEE 状态正常" width="360"></a>
 
-```xml
-<?xml version="1.0"?>
-<AndroidAttestation>
-    <NumberOfKeyboxes>1</NumberOfKeyboxes>
-    <Keybox DeviceID="...">
-        <Key algorithm="ecdsa|rsa">
-            <PrivateKey format="pem">
------BEGIN EC PRIVATE KEY-----
-...
------END EC PRIVATE KEY-----
-            </PrivateKey>
-            <CertificateChain>
-                <NumberOfCertificates>...</NumberOfCertificates>
-                <Certificate format="pem">
------BEGIN CERTIFICATE-----
-...
------END CERTIFICATE-----
-                </Certificate>
-                <!-- more certificates -->
-            </CertificateChain>
-        </Key>
-    </Keybox>
-</AndroidAttestation>
-```
+### 密钥认证 1.8.6：远程密钥配置与证书链
 
-### `target.txt` — mode selection
+<a href="docs/screenshots/key-attestation-186.jpg"><img src="docs/screenshots/key-attestation-186.jpg" alt="密钥认证 1.8.6：远程密钥配置与证书链" width="360"></a>
 
-Tricky Store OSS supports two modes: **leaf certificate hacking** and **certificate generation**. On TEE-broken devices, leaf hacking won't work since the leaf certificate can't be retrieved from TEE. The module picks the right mode automatically per device.
+### 密钥认证 2.0.5：远程密钥配置与证书链
 
-Override per package with a suffix:
+<a href="docs/screenshots/key-attestation-205.jpg"><img src="docs/screenshots/key-attestation-205.jpg" alt="密钥认证 2.0.5：远程密钥配置与证书链" width="360"></a>
 
-| Suffix | Behavior |
-|--------|----------|
-| *(none)* | Automatic mode |
-| `?` | Force leaf hacking |
-| `!` | Force certificate generation |
+### 春秋 4.6.2：Normal
 
-```
-# target.txt
-com.google.android.gsf              # automatic
-io.github.vvb2060.keyattestation?   # leaf hacking
-com.google.android.gms!             # certificate generation
-```
+<a href="docs/screenshots/chunqiu-462.jpg"><img src="docs/screenshots/chunqiu-462.jpg" alt="春秋 4.6.2：Normal" width="360"></a>
 
-### `security_patch.txt`
+## 来源、版权与许可证
 
-Optional. Lives at `/data/adb/tricky_store/security_patch.txt`. It sets the three patch levels a spoofed attestation reports: `osPatchLevel` (system), `vendorPatchLevel`, and `bootPatchLevel`. It only changes KeyAttestation output, not system properties. Changes apply on save, so no reboot is needed.
+上游项目：[TS-OSS 199 / dda5277；beakthoven 及原项目贡献者](https://github.com/beakthoven/TrickyStoreOSS)。功能增强、集成和文档由 Moderate-Qi 维护，保留原作者署名与第三方版权记录。
 
-Lines starting with `#` are comments, and blank lines are ignored.
+[GPL-3.0-or-later](LICENSE)。具体修改、来源和构建入口见 [CHANGELOG_LOCAL.md](CHANGELOG_LOCAL.md)、[NOTICE.md](NOTICE.md) 和 [BUILDING.md](BUILDING.md)。
 
-#### Global and per-package
+## 配套项目
 
-Settings above a package header are considered global and is the default for every app. A package header (`[package.name]`) on its own line targets one app; everything below it applies only to that app until the next header. This lets you give different apps different dates, for example an old system date for `com.google.android.gms` and a recent one everywhere else.
+- [PIF 日期管理增强版](https://github.com/Moderate-Qi/PlayIntegrityFix)
+- [HMA-OSS UID 一体化增强版](https://github.com/Moderate-Qi/HMA-OSS-UID)
+- [DuckUSB Service 服务增强版](https://github.com/Moderate-Qi/DuckUSB-Service)
+- [TrickyAddon 目标管理增强版](https://github.com/Moderate-Qi/TrickyAddon)
 
-A package inherits anything it does not set from the global block. For example: `[com.google.android.gms]` block that sets only `system=` still picks up the global `vendor=` and `boot=`.
+## 免责声明
 
-#### Keys and dates
+如有侵权请联系我删除。
 
-The keys are `system`, `vendor`, `boot`, and `all`. `all` sets all three at once and any single key overrides it.
-
-Dates can be written as `YYYY-MM-DD`, `YYYYMMDD`, or `YYYYMM`. `YYYY`, `MM`, and `DD` work as placeholders for the current year, month, and day; they resolve on every attestation, so `YYYY-MM-05` always lands on the 5th of the current month.
-
-#### Special keywords
-
-- `no` omits that patch level tag entirely. The attestation reports nothing for it.
-- `device_default` keeps the device's real value for that component.
-- `prop` mirrors the system security-patch prop (`ro.build.version.security_patch`). It is kept for backward compatibility; `device_default` is the more accurate name for new configs.
-
-#### Examples
-
-Simple form, one date for all three levels:
-
-```
-20241101
-```
-
-Per partition:
-
-```
-# system patch level
-system=202411
-# report nothing for boot
-boot=no
-# vendor, alternate date format
-vendor=2024-11-01
-# keep the device's real boot level instead
-# boot=device_default
-```
-
-Per-package overrides:
-
-```
-# global default for every app
-system=YYYY-MM-05
-vendor=device_default
-boot=no
-
-# GMS needs the old print date for a legacy <A13 STRONG verdict
-[com.google.android.gms]
-system=2024-10-01
-
-# a demo app with its own set
-[org.app.demo]
-all=2025-09-15
-boot=device_default
-```
-
-GMS overrides only `system`; it inherits `vendor=device_default` and `boot=no` from the global block. The demo app sets all three to `2025-09-15` via `all`, then carves boot back out to the real device value.
-
-> This only affects KeyAttestation results. `resetprop` can be used separately if you need to change system properties.
-
----
-
-## Contributing
-
-PRs welcome. Thanks for backing real open-source work.
-
-## Acknowledgements
-
-- [BootloaderSpoofer](https://github.com/chiteroman/BootloaderSpoofer) *(dead, relies on forks/mirrors)*
-- [FrameworkPatch](https://github.com/chiteroman/FrameworkPatch) *(dead, relies on forks/mirrors)*
-- [KeyAttestation](https://github.com/vvb2060/KeyAttestation)
-- [KeystoreInjection](https://github.com/aviraxp/Zygisk-KeystoreInjection)
-- [PLTI](https://github.com/PerformanC/PLTI)
-- [LSPosed](https://github.com/LSPosed/LSPosed)
-- [PlayIntegrityFork](https://github.com/osm0sis/PlayIntegrityFork)
+仅代表本人使用的当前系统和当前环境下的实测结果，且通过相关检测器不代表所有软件都检测不到环境异常，请勿用于游戏作弊等场景。

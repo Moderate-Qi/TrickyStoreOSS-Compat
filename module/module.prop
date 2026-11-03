@@ -1,7 +1,6 @@
 id=tricky_store
 name=Tricky Store OSS
-version=REPLACEMEVER
-versionCode=REPLACEMEVERCODE
-author=beakthoven
-description=A trick of keystore but open source.
-updateJson=https://raw.githubusercontent.com/beakthoven/TrickyStoreOSS/main/update.json
+version=v3.1.0-199-compat.10
+versionCode=209
+author=beakthoven; local compatibility integration
+description=TSOSS 199 with key-service behavior compatibility fixes.

@@ -22,7 +22,7 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.SecretKeySpec
 
 object PersistenceManager {
-    private const val FORMAT_VERSION = 4
+    private const val FORMAT_VERSION = 5
     private const val LEGACY_FORMAT_VERSION = 3
     private const val MAX_RECORD_BYTES = 16 * 1024 * 1024
     private const val MAX_ALIAS_LENGTH = 4096
@@ -162,7 +162,8 @@ object PersistenceManager {
     ): ByteArray {
         val bytes = java.io.ByteArrayOutputStream()
         DataOutputStream(bytes).use { out ->
-                out.writeByte(FORMAT_VERSION)
+                val format = if (params.applicationId != null || params.applicationData != null) FORMAT_VERSION else 4
+                out.writeByte(format)
                 out.writeInt(uid)
                 out.writeUTF(alias)
                 out.writeInt(securityLevel)
@@ -257,6 +258,13 @@ object PersistenceManager {
                 useState?.bootIdentity?.let(out::writeUTF)
                 out.writeBoolean(ownerIdentityFingerprint != null)
                 ownerIdentityFingerprint?.let { out.write(it.copyOf()) }
+                if (format >= 5) for (binding in listOf(params.applicationId, params.applicationData)) {
+                    out.writeBoolean(binding != null)
+                    if (binding != null) {
+                        out.writeInt(binding.size)
+                        out.write(binding)
+                    }
+                }
             }
         return bytes.toByteArray()
     }
@@ -273,7 +281,7 @@ object PersistenceManager {
                     DataInputStream(file.inputStream().buffered()).use { ins ->
                         require(file.length() in 1..MAX_RECORD_BYTES.toLong())
                         val version = ins.readUnsignedByte()
-                        require(version == FORMAT_VERSION || version == LEGACY_FORMAT_VERSION) { "unsupported format $version" }
+                        require(version in LEGACY_FORMAT_VERSION..FORMAT_VERSION) { "unsupported format $version" }
                         val uid = ins.readInt()
                         require(uid >= 0)
                         val alias = ins.readUTF()
@@ -355,7 +363,7 @@ object PersistenceManager {
                         val createdAtMs: Long?
                         val useState: UseState?
                         var ownerIdentityFingerprint: ByteArray? = null
-                        if (version >= FORMAT_VERSION) {
+                        if (version >= 4) {
                             maxUsesPerBoot = ins.readInt().also { require(it >= 0) }
                             val sidCount = ins.readInt()
                             require(sidCount in 0..MAX_INT_LIST_COUNT)
@@ -386,6 +394,13 @@ object PersistenceManager {
                             createdAtMs = null
                             useState = UseState(if (usageCountLimit > 0) 0 else null, if (usageCountLimit > 0) 0 else null, null)
                         }
+                        fun readBinding(): ByteArray? {
+                            if (version < 5 || !ins.readBoolean()) return null
+                            val size = ins.readInt().also { require(it in 0..MAX_BLOB_BYTES) }
+                            return ByteArray(size).also { ins.readFully(it) }
+                        }
+                        val applicationId = readBinding()
+                        val applicationData = readBinding()
                         require(ins.available() == 0)
 
                         val keyPair: KeyPair? =
@@ -426,6 +441,8 @@ object PersistenceManager {
                                 this.noAuthRequired = noAuthRequired
                                 this.origin = origin
                                 this.rsaPublicExponent = rsaExp
+                                this.applicationId = applicationId
+                                this.applicationData = applicationData
                             }
 
                         require(keyPair == null || keyPair.public.algorithm.equals(if (algorithm == Algorithm.RSA) "RSA" else "EC", ignoreCase = true))

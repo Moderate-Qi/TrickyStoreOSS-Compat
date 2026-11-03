@@ -6,6 +6,7 @@
 package io.github.beakthoven.TrickyStoreOSS.interceptors
 
 import android.annotation.SuppressLint
+import android.database.sqlite.SQLiteDatabase
 import android.hardware.security.keymint.SecurityLevel
 import android.os.IBinder
 import android.os.Parcel
@@ -40,6 +41,7 @@ object Keystore2Interceptor : BaseKeystoreInterceptor() {
     private val updateSubcomponentTransaction = transactCode("updateSubcomponent")
     private val listEntriesTransaction = transactCode("listEntries")
     private val listEntriesBatchedTransaction = transactCode("listEntriesBatched")
+    private val getNumberOfEntriesTransaction = transactCode("getNumberOfEntries")
     private val grantTransaction = transactCode("grant")
     private val ungrantTransaction = transactCode("ungrant")
     private val domainGrant: Int = Domain.GRANT
@@ -52,6 +54,7 @@ object Keystore2Interceptor : BaseKeystoreInterceptor() {
                 updateSubcomponentTransaction,
                 listEntriesTransaction,
                 listEntriesBatchedTransaction,
+                getNumberOfEntriesTransaction,
                 grantTransaction,
                 ungrantTransaction,
             )
@@ -345,7 +348,8 @@ object Keystore2Interceptor : BaseKeystoreInterceptor() {
         }
         if (
             listEntriesTransaction >= 0 &&
-                (code == listEntriesTransaction || code == listEntriesBatchedTransaction) &&
+                (code == listEntriesTransaction || code == listEntriesBatchedTransaction ||
+                    code == getNumberOfEntriesTransaction) &&
                 (SecurityLevelInterceptor.keys.keys.any { it.uid == callingUid } ||
                     PkgConfig.needGenerate(callingUid) || PkgConfig.needHack(callingUid))
         ) {
@@ -399,6 +403,46 @@ object Keystore2Interceptor : BaseKeystoreInterceptor() {
         return raw.onFailure { Logger.e("listEntries merge failed uid=$callingUid", it) }.getOrNull() ?: Skip
     }
 
+    /** Merge the APP inventory using the same distinct aliases as listEntries. */
+    private fun mergeEntryCount(callingUid: Int, data: Parcel, reply: Parcel, resultCode: Int): Result {
+        return runCatching {
+            if (resultCode != 0) return@runCatching Skip
+            data.enforceInterface(IKeystoreService.DESCRIPTOR)
+            val domain = data.readInt()
+            data.readLong() // APP namespace, as in the platform, is selected by the caller UID.
+            if (domain != Domain.APP || reply.hasException()) return@runCatching Skip
+            val realCount = reply.readInt()
+            if (realCount < 0) return@runCatching Skip
+            val aliases = SecurityLevelInterceptor.keys.keys.asSequence()
+                .filter { it.uid == callingUid }.map { it.alias }.toSet()
+            if (aliases.isEmpty()) return@runCatching Skip
+            // A software entry can replace an alias which also exists in keystore2. Count it
+            // once, as listEntries does. The read-only query reads names, never key material.
+            // Skip this query entirely when the platform inventory is empty.
+            val nativeAliases = if (realCount == 0) emptySet() else {
+                SQLiteDatabase.openDatabase(
+                    "/data/misc/keystore/persistent.sqlite", null,
+                    SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS,
+                ).use { db ->
+                    db.rawQuery(
+                        "SELECT alias FROM keyentry WHERE domain = 0 AND namespace = ? " +
+                            "AND key_type = 0 AND state = 1 AND alias IS NOT NULL",
+                        arrayOf(callingUid.toString()),
+                    ).use { cursor ->
+                        buildSet { while (cursor.moveToNext()) add(cursor.getString(0)) }
+                    }
+                }
+            }
+            val mergedCount = Math.addExact(realCount, aliases.count { it !in nativeAliases })
+            if (mergedCount == realCount) return@runCatching Skip
+            val p = Parcel.obtain()
+            p.writeNoException()
+            p.writeInt(mergedCount)
+            OverrideReply(0, p)
+        }.onFailure { Logger.w("APP inventory count merge failed uid=$callingUid; platform response retained", it) }
+            .getOrNull() ?: Skip
+    }
+
     override fun onPostTransact(
         target: IBinder,
         code: Int,
@@ -413,11 +457,14 @@ object Keystore2Interceptor : BaseKeystoreInterceptor() {
 
         if (
             listEntriesTransaction >= 0 &&
-                (code == listEntriesTransaction || code == listEntriesBatchedTransaction) &&
+                (code == listEntriesTransaction || code == listEntriesBatchedTransaction ||
+                    code == getNumberOfEntriesTransaction) &&
                 (SecurityLevelInterceptor.keys.keys.any { it.uid == callingUid } ||
                     PkgConfig.needGenerate(callingUid) || PkgConfig.needHack(callingUid))
         ) {
-            return mergeListEntries(callingUid, code, data, reply, resultCode)
+            return if (code == getNumberOfEntriesTransaction)
+                mergeEntryCount(callingUid, data, reply, resultCode)
+            else mergeListEntries(callingUid, code, data, reply, resultCode)
         }
 
         if (code == deleteKeyTransaction && resultCode == 0) {

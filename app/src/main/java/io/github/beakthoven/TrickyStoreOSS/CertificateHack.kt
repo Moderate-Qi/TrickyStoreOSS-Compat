@@ -44,8 +44,24 @@ object CertificateHack {
         return authorizations
             .mapNotNull { auth ->
                 val tag = auth.keyParameter.tag
+                if (tag == Tag.ROOT_OF_TRUST) {
+                    return@mapNotNull runCatching {
+                        val root = ASN1Sequence.getInstance(auth.keyParameter.value.blob)
+                        require(root.size() == 4)
+                        Authorization().apply {
+                            securityLevel = auth.securityLevel
+                            keyParameter = android.hardware.security.keymint.KeyParameter().apply {
+                                this.tag = tag
+                                value = KeyParameterValue.blob(DERSequence(arrayOf(
+                                    root.getObjectAt(0), ASN1Boolean.TRUE, ASN1Enumerated(0), root.getObjectAt(3),
+                                )).encoded)
+                            }
+                        }
+                    }.getOrDefault(auth)
+                }
                 val override =
                     when (tag) {
+                        Tag.OS_VERSION -> AndroidUtils.osVersion
                         Tag.OS_PATCHLEVEL -> os
                         Tag.VENDOR_PATCHLEVEL -> vendor
                         Tag.BOOT_PATCHLEVEL -> boot

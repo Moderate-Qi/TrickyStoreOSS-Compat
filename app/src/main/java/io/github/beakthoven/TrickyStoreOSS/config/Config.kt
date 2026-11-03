@@ -267,7 +267,8 @@ object PkgConfig {
             }
             val contexts = LinkedHashMap<String, MutableList<String>>()
             var current = ""
-            f.readLines().forEach { line ->
+            val patchLines = f.readLines()
+            patchLines.forEach { line ->
                 val trimmed = line.substringBefore('#').trim()
                 if (trimmed.isEmpty()) return@forEach
                 patchSectionRegex.find(trimmed)?.let { current = it.groupValues[1] }
@@ -275,7 +276,14 @@ object PkgConfig {
             }
             val parsed = mutableMapOf<String, CustomPatchLevel>()
             for ((ctx, lines) in contexts) parsePatchContext(lines)?.let { parsed[ctx] = it }
-            globalPatchLevel = parsed[""]
+            val global = parsed[""]
+            val pifSplit = patchLines.any { it.trim() == "# PIF_GOOGLE_PATCH_BEGIN" } &&
+                patchLines.any { it.trim() == "# PIF_GOOGLE_PATCH_END" }
+            // The old split-date writer copied the framework date into global boot. Keep
+            // its explicit Google package dates and use the device boot value elsewhere.
+            globalPatchLevel = if (pifSplit && global?.boot != null &&
+                global.boot.matches(Regex("\\d{4}-\\d{2}-\\d{2}")) && global.boot == global.vendor)
+                global.copy(boot = "device_default") else global
             packagePatchLevels = parsed.filterKeys { it.isNotEmpty() }
             SecurityLevelInterceptor.invalidatePatchedResponses()
             Logger.i(

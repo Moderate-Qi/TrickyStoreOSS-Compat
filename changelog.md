@@ -1,3 +1,7 @@
+# 上游更新记录
+
+增强版更新见 [CHANGELOG_LOCAL.md](CHANGELOG_LOCAL.md)。
+
 ## Commits
 
 - app: Bump to v3.1.0 (41383f5)
@@ -29,4 +33,3 @@
 - #73 tee伪造问题
 
 **Full Changelog**: https://github.com/beakthoven/TrickyStoreOSS/compare/v3.0.0...v3.1.0
-

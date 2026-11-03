@@ -7,6 +7,7 @@ plugins {
     alias(libs.plugins.android.library)
 }
 
+
 android {
     namespace = "io.github.beakthoven.stub"
     compileSdk = 37

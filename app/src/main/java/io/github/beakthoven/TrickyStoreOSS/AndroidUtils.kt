@@ -119,10 +119,10 @@ object AndroidUtils {
         getCustomPatchLevel(uid, "system", true) ?: Build.VERSION.SECURITY_PATCH.convertPatchLevel(true)
 
     fun vendorPatchLevelLong(uid: Int): Int =
-        getCustomPatchLevel(uid, "vendor", true) ?: Build.VERSION.SECURITY_PATCH.convertPatchLevel(true)
+        getCustomPatchLevel(uid, "vendor", true) ?: devicePatchLevel("vendor")
 
     fun bootPatchLevelLong(uid: Int): Int =
-        getCustomPatchLevel(uid, "boot", true) ?: Build.VERSION.SECURITY_PATCH.convertPatchLevel(true)
+        getCustomPatchLevel(uid, "boot", true) ?: devicePatchLevel("boot")
 
     // For patching a real keymaster cert: null = device_default (keep the original real value),
     // DO_NOT_REPORT = omit, else = the value to inject. Used by the leaf-hack path so a real,
@@ -144,9 +144,19 @@ object AndroidUtils {
                 else -> pkg?.all ?: global?.all
             }
 
-        // Unset, or explicit "prop": mirror the system security-patch prop (TrickyStore behavior).
-        if (value == null || value.equals("prop", ignoreCase = true))
-            return Build.VERSION.SECURITY_PATCH.convertPatchLevel(isLong)
+        // Each component has its own property; a later framework SPL does not update boot.
+        if (value == null || value.equals("prop", ignoreCase = true)) {
+            val date = when (component) {
+                "vendor" -> SystemProperties.get("ro.vendor.build.security_patch", "").ifBlank {
+                    SystemProperties.get("vendor.build.security_patch", "")
+                }
+                "boot" -> SystemProperties.get("ro.bootimage.build.security_patch", "")
+                else -> Build.VERSION.SECURITY_PATCH
+            }
+            return if (date.isNotBlank()) date.convertPatchLevel(isLong)
+                else if (component == "system") Build.VERSION.SECURITY_PATCH.convertPatchLevel(isLong)
+                else null
+        }
 
         when {
             value.equals("no", ignoreCase = true) -> return DO_NOT_REPORT
@@ -157,6 +167,24 @@ object AndroidUtils {
         }
 
         return parsePatchLevelValue(resolveDateValue(value), component, isLong) ?: DO_NOT_REPORT
+    }
+
+    private fun devicePatchLevel(component: String): Int {
+        val native = when (component) {
+            "vendor" -> CachedAttestData?.vendorPatchLevel
+            "boot" -> CachedAttestData?.bootPatchLevel
+            else -> null
+        }
+        if (native != null && native > 0) return native
+        if (component == "boot") {
+            val built = SystemProperties.get("ro.bootimage.build.date.utc", "").toLongOrNull()
+            if (built != null && built > 0) {
+                val date = java.time.Instant.ofEpochSecond(built).atZone(java.time.ZoneOffset.UTC).toLocalDate()
+                return date.year * 10000 + date.monthValue * 100 + date.dayOfMonth
+            }
+        }
+        // An unavailable component is omitted rather than borrowing the framework date.
+        return DO_NOT_REPORT
     }
 
     // ponytail: resolves per-attestation, so date templates stay current without a reload
@@ -199,7 +227,16 @@ object AndroidUtils {
         )
 
     val osVersion: Int
-        get() = CachedAttestData?.osVersion ?: osVersionMap[Build.VERSION.SDK_INT] ?: 170000
+        get() {
+            val release = Build.VERSION.RELEASE.substringBefore('-').split('.')
+            val major = release.getOrNull(0)?.toIntOrNull()
+            if (major != null && major in 1..99) {
+                val minor = release.getOrNull(1)?.toIntOrNull()?.coerceIn(0, 99) ?: 0
+                val sub = release.getOrNull(2)?.toIntOrNull()?.coerceIn(0, 99) ?: 0
+                return major * 10000 + minor * 100 + sub
+            }
+            return osVersionMap[Build.VERSION.SDK_INT] ?: CachedAttestData?.osVersion ?: 170000
+        }
 
     private val attestVersionMap =
         mapOf(

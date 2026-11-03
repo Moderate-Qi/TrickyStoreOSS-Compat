@@ -20,16 +20,20 @@ import io.github.beakthoven.TrickyStoreOSS.config.PkgConfig
 import io.github.beakthoven.TrickyStoreOSS.interceptors.SecurityLevelInterceptor
 import io.github.beakthoven.TrickyStoreOSS.logging.Logger
 import java.io.File
+import java.io.ByteArrayOutputStream
 import java.math.BigInteger
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 import java.security.KeyPair
 import java.security.KeyPairGenerator
+import java.security.KeyFactory
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.security.cert.Certificate
 import java.security.spec.ECGenParameterSpec
 import java.security.spec.RSAKeyGenParameterSpec
+import java.security.spec.PKCS8EncodedKeySpec
+import java.security.spec.X509EncodedKeySpec
 import java.util.Date
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
@@ -44,13 +48,23 @@ import org.bouncycastle.asn1.DERSequence
 import org.bouncycastle.asn1.DERSet
 import org.bouncycastle.asn1.DERTaggedObject
 import org.bouncycastle.asn1.x500.X500Name
+import org.bouncycastle.asn1.x509.BasicConstraints
 import org.bouncycastle.asn1.x509.Extension
 import org.bouncycastle.asn1.x509.KeyUsage
 import org.bouncycastle.cert.X509CertificateHolder
 import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter
 import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder
+import org.bouncycastle.crypto.params.ECPrivateKeyParameters
+import org.bouncycastle.crypto.params.ECPublicKeyParameters
+import org.bouncycastle.crypto.params.RSAPrivateCrtKeyParameters
+import org.bouncycastle.crypto.params.RSAKeyParameters
+import org.bouncycastle.crypto.util.PrivateKeyFactory
+import org.bouncycastle.crypto.util.SubjectPublicKeyInfoFactory
+import org.bouncycastle.asn1.x9.ECNamedCurveTable
 import org.bouncycastle.jce.provider.BouncyCastleProvider
 import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder
+import org.bouncycastle.operator.ContentSigner
+import org.bouncycastle.operator.DefaultSignatureAlgorithmIdentifierFinder
 
 object CertificateGen {
     enum class AuthPolicyProvenance { UNKNOWN, RAW_REQUEST }
@@ -100,9 +114,11 @@ object CertificateGen {
         var includeUniqueId: Boolean? = null,
         var noAuthRequired: Boolean? = null,
         var origin: Int? = null,
+        var applicationId: ByteArray? = null,
+        var applicationData: ByteArray? = null,
     ) {
         constructor(params: Array<KeyParameter>) : this() {
-            var authPolicyParsed = true
+            var requestParsed = true
             params.forEach { p ->
                 runCatching {
                         val v = p.value
@@ -112,7 +128,9 @@ object CertificateGen {
                             Tag.CERTIFICATE_SERIAL -> certificateSerial = BigInteger(v.blob)
                             Tag.CERTIFICATE_NOT_BEFORE -> certificateNotBefore = Date(v.dateTime)
                             Tag.CERTIFICATE_NOT_AFTER -> certificateNotAfter = Date(v.dateTime)
-                            Tag.CERTIFICATE_SUBJECT -> certificateSubject = X500Name(X500Principal(v.blob).name)
+                            Tag.CERTIFICATE_SUBJECT -> certificateSubject = X500Name.getInstance(v.blob)
+                            Tag.APPLICATION_ID -> applicationId = v.blob.copyOf()
+                            Tag.APPLICATION_DATA -> applicationData = v.blob.copyOf()
                             Tag.RSA_PUBLIC_EXPONENT -> rsaPublicExponent = BigInteger.valueOf(v.longInteger)
                             Tag.EC_CURVE -> {
                                 ecCurve = v.ecCurve
@@ -152,19 +170,19 @@ object CertificateGen {
                         }
                     }
                     .onFailure {
-                        if (
-                            p.tag == Tag.USER_SECURE_ID || p.tag == Tag.USER_AUTH_TYPE || p.tag == Tag.AUTH_TIMEOUT ||
-                                p.tag == Tag.ALLOW_WHILE_ON_BODY || p.tag == Tag.TRUSTED_USER_PRESENCE_REQUIRED ||
-                                p.tag == Tag.TRUSTED_CONFIRMATION_REQUIRED || p.tag == Tag.UNLOCKED_DEVICE_REQUIRED ||
-                                p.tag == Tag.NO_AUTH_REQUIRED
-                        )
-                            authPolicyParsed = false
+                        // A malformed known value must be validated by the real service;
+                        // silently substituting a default would change the caller's request.
+                        requestParsed = false
                         Logger.d("Skipping key parameter tag=${p.tag}: ${it.message}")
                     }
             }
             authPolicyProvenance =
-                if (authPolicyParsed) AuthPolicyProvenance.RAW_REQUEST else AuthPolicyProvenance.UNKNOWN
-            if (ecCurveName == null && keySize != 0) ecCurveName = resolveEcCurveName(0, keySize)
+                if (requestParsed) AuthPolicyProvenance.RAW_REQUEST else AuthPolicyProvenance.UNKNOWN
+            if (algorithm == Algorithm.EC && ecCurveName == null && keySize != 0) {
+                // P_224 is enum value 0; it is not a sentinel for an omitted curve.
+                ecCurveName = resolveEcCurveName(-1, keySize)
+                EC_CURVES.firstOrNull { it.name == ecCurveName }?.let { ecCurve = it.curve }
+            }
         }
 
         val noAuthRequiredIsValid: Boolean
@@ -210,6 +228,7 @@ object CertificateGen {
 
                 Algorithm.RSA -> {
                     Logger.d("Generating RSA keypair of size ${params.keySize}")
+                    params.rsaPublicExponent = params.rsaPublicExponent ?: RSAKeyGenParameterSpec.F4
                     KeyPairGenerator.getInstance("RSA", BouncyCastleProvider.PROVIDER_NAME)
                         .apply {
                             initialize(
@@ -238,12 +257,78 @@ object CertificateGen {
         params: KeyGenParameters,
         securityLevel: Int = 1,
     ): Pair<KeyPair, List<Certificate>>? {
+        val keyPair = generateKeyPair(params) ?: return null
+        return certificateChainForKey(uid, descriptor, attestKeyDescriptor, params, securityLevel, keyPair)
+    }
+
+    /** Import supported no-auth asymmetric material without substituting the caller's key pair. */
+    fun importAsymmetricKey(
+        uid: Int,
+        descriptor: KeyDescriptor,
+        params: KeyGenParameters,
+        keyData: ByteArray,
+        securityLevel: Int,
+    ): Pair<KeyPair, List<Certificate>>? {
+        val pair = runCatching {
+            val privateParams = PrivateKeyFactory.createKey(keyData)
+            val publicParams = when (privateParams) {
+                is ECPrivateKeyParameters -> {
+                    if (params.algorithm != Algorithm.EC) return null
+                    val curve = EC_CURVES.firstOrNull { c ->
+                        val expected = ECNamedCurveTable.getByName(c.name) ?: return@firstOrNull false
+                        val actual = privateParams.parameters
+                        expected.curve == actual.curve && expected.g == actual.g &&
+                            expected.n == actual.n && expected.h == actual.h
+                    } ?: return null
+                    if (params.keySize != 0 && params.keySize != curve.size) return null
+                    if (params.ecCurveName != null && params.ecCurveName != curve.name) return null
+                    params.keySize = curve.size
+                    params.ecCurve = curve.curve
+                    params.ecCurveName = curve.name
+                    ECPublicKeyParameters(privateParams.parameters.g.multiply(privateParams.d).normalize(), privateParams.parameters)
+                }
+                is RSAPrivateCrtKeyParameters -> {
+                    if (params.algorithm != Algorithm.RSA) return null
+                    val size = privateParams.modulus.bitLength()
+                    if (size !in setOf(2048, 3072, 4096)) return null
+                    if (params.keySize != 0 && params.keySize != size) return null
+                    if (params.rsaPublicExponent != null && params.rsaPublicExponent != privateParams.publicExponent) return null
+                    params.keySize = size
+                    params.rsaPublicExponent = privateParams.publicExponent
+                    RSAKeyParameters(false, privateParams.modulus, privateParams.publicExponent)
+                }
+                else -> return null
+            }
+            val algorithm = if (params.algorithm == Algorithm.EC) "EC" else "RSA"
+            val factory = KeyFactory.getInstance(algorithm, BouncyCastleProvider.PROVIDER_NAME)
+            KeyPair(
+                factory.generatePublic(X509EncodedKeySpec(SubjectPublicKeyInfoFactory.createSubjectPublicKeyInfo(publicParams).encoded)),
+                factory.generatePrivate(PKCS8EncodedKeySpec(keyData)),
+            )
+        }.getOrNull() ?: return null
+        params.origin = 2 // KeyOrigin.IMPORTED
+        return certificateChainForKey(uid, descriptor, null, params, securityLevel, pair)
+    }
+
+    private fun certificateChainForKey(
+        uid: Int,
+        descriptor: KeyDescriptor,
+        attestKeyDescriptor: KeyDescriptor?,
+        params: KeyGenParameters,
+        securityLevel: Int,
+        keyPair: KeyPair,
+    ): Pair<KeyPair, List<Certificate>>? {
         val raw = runCatching {
             Logger.i("Requested KeyPair with alias: ${descriptor.alias}")
             attestKeyDescriptor?.let { Logger.i("Requested KeyPair with attestKey: ${it.alias}") }
+            if (attestKeyDescriptor != null && params.attestationChallenge == null) {
+                throw ServiceSpecificException(
+                    KeymasterDefs.KM_ERROR_ATTESTATION_CHALLENGE_MISSING,
+                    "Designated attestation key requires an attestation challenge",
+                )
+            }
 
             params.createdAtMs = params.createdAtMs ?: System.currentTimeMillis()
-            val keyPair = generateKeyPair(params) ?: return null
             val keybox = getKeyboxForAlgorithm(params.algorithm) ?: return null
             if (keybox.certificates.isEmpty()) {
                 Logger.e("Keybox has no certificates")
@@ -251,16 +336,22 @@ object CertificateGen {
             }
 
             val signing =
-                if (attestKeyDescriptor != null) {
+                if (params.attestationChallenge == null) {
+                    // An ATTEST_KEY created without a challenge is a self-signed CA, not an
+                    // attestation of that key. Its later children use this stored certificate.
+                    Triple(keyPair, params.certificateSubject ?: X500Name("CN=Android Keystore Key"), emptyList())
+                } else if (attestKeyDescriptor != null) {
                     getAttestationKeyInfo(uid, attestKeyDescriptor, securityLevel)
                 } else {
-                    keybox.keyPair to X509CertificateHolder(keybox.certificates[0].encoded).subject
+                    Triple(keybox.keyPair, X509CertificateHolder(keybox.certificates[0].encoded).subject, keybox.certificates)
                 }
 
             val leaf = buildCertificate(keyPair, keybox, params, signing.second, uid, securityLevel, signing.first)
             val chain = buildList {
                 add(leaf)
-                if (attestKeyDescriptor == null) addAll(keybox.certificates)
+                // We intercept IKeystoreSecurityLevel, after keystore2's HAL chain assembly.
+                // Unlike a HAL-only implementation, this reply must include the parent chain.
+                addAll(signing.third)
             }
             keyPair to chain
         }
@@ -287,7 +378,7 @@ object CertificateGen {
         uid: Int,
         descriptor: KeyDescriptor,
         securityLevel: Int,
-    ): Pair<KeyPair, X500Name> {
+    ): Triple<KeyPair, X500Name, List<Certificate>> {
         val resolved = SecurityLevelInterceptor.resolveDesignatedAttestationKey(uid, descriptor)
             ?: throw ServiceSpecificException(
                 KeymasterDefs.KM_ERROR_INVALID_ARGUMENT,
@@ -306,8 +397,10 @@ object CertificateGen {
             )
         val keyPair = info.keyPair
         val certificates =
-            info.response.metadata?.certificate?.let { leaf ->
-                CertificateUtils.run { leaf.toCertificates() }
+            info.response.metadata?.let { metadata ->
+                CertificateUtils.run {
+                    metadata.certificate.toCertificates() + metadata.certificateChain.toCertificates()
+                }
             }
         val storedPurposes =
             info.response.metadata?.authorizations
@@ -329,7 +422,7 @@ object CertificateGen {
             )
         }
         val signingKey = keyPair!!
-        return signingKey to X509CertificateHolder(certificates.first().encoded).subject
+        return Triple(signingKey, X509CertificateHolder(certificates.first().encoded).subject, certificates)
     }
 
     private fun buildCertificate(
@@ -355,8 +448,8 @@ object CertificateGen {
             params.purpose.fold(0) { acc, p ->
                 acc or
                     when (p) {
-                        KeyPurpose.SIGN -> KeyUsage.digitalSignature
-                        KeyPurpose.DECRYPT -> KeyUsage.dataEncipherment
+                        KeyPurpose.SIGN, KeyPurpose.VERIFY -> KeyUsage.digitalSignature
+                        KeyPurpose.DECRYPT, KeyPurpose.ENCRYPT -> KeyUsage.dataEncipherment or KeyUsage.keyEncipherment
                         KeyPurpose.WRAP_KEY -> KeyUsage.keyEncipherment
                         KeyPurpose.AGREE_KEY -> KeyUsage.keyAgreement
                         KeyPurpose.ATTEST_KEY -> KeyUsage.keyCertSign
@@ -364,7 +457,10 @@ object CertificateGen {
                     }
             }
         if (keyUsageBits != 0) builder.addExtension(Extension.keyUsage, true, KeyUsage(keyUsageBits))
-        builder.addExtension(buildAttestExtension(params, uid, securityLevel, creationTimeMs))
+        if (params.purpose.contains(KeyPurpose.ATTEST_KEY))
+            builder.addExtension(Extension.basicConstraints, true, BasicConstraints(true))
+        if (params.attestationChallenge != null)
+            builder.addExtension(buildAttestExtension(params, uid, securityLevel, creationTimeMs))
         val signerAlgorithm =
             when (signingKeyPair.private) {
                 is java.security.interfaces.ECPrivateKey -> "ECDSA"
@@ -374,9 +470,23 @@ object CertificateGen {
                         "Unsupported attestation signing key algorithm: ${signingKeyPair.private.algorithm}"
                     )
             }
-        val digestName = CertificateUtils.digestName(params.digest.firstOrNull { it != 0 } ?: 0, false)
-        val signer =
-            JcaContentSignerBuilder("${digestName}with$signerAlgorithm")
+        // KeyMint signs certificates with the issuer's fixed certificate-signing mode.
+        // DIGEST authorizes operations on the subject key and does not select this signature.
+        val digestName = "SHA256"
+        val signatureAlgorithm = "${digestName}with$signerAlgorithm"
+        val canSelfSign = params.purpose.any { it == KeyPurpose.SIGN || it == KeyPurpose.ATTEST_KEY }
+        val signer: ContentSigner =
+            if (params.attestationChallenge == null && !canSelfSign) {
+                // KeyMint returns an unsigned certificate for an unchallenged key
+                // whose purposes do not allow signing. Keep its AlgorithmIdentifier.
+                object : ContentSigner {
+                    private val output = ByteArrayOutputStream()
+                    override fun getAlgorithmIdentifier() =
+                        DefaultSignatureAlgorithmIdentifierFinder().find(signatureAlgorithm)
+                    override fun getOutputStream() = output
+                    override fun getSignature() = ByteArray(0)
+                }
+            } else JcaContentSignerBuilder(signatureAlgorithm)
                 .setProvider(BouncyCastleProvider.PROVIDER_NAME)
                 .build(signingKeyPair.private)
         return JcaX509CertificateConverter()
@@ -393,9 +503,12 @@ object CertificateGen {
         val raw = runCatching {
             params.createdAtMs = params.createdAtMs ?: System.currentTimeMillis()
             val keybox = getKeyboxForAlgorithm(params.algorithm) ?: return null
-            val issuer = X509CertificateHolder(keybox.certificates[0].encoded).subject
-            val leaf = buildCertificate(keyPair, keybox, params, issuer, uid, securityLevel)
-            (listOf(leaf) + keybox.certificates).map { it.encoded }
+            val attested = params.attestationChallenge != null
+            val issuer = if (attested) X509CertificateHolder(keybox.certificates[0].encoded).subject
+                else params.certificateSubject ?: X500Name("CN=Android Keystore Key")
+            val signer = if (attested) keybox.keyPair else keyPair
+            val leaf = buildCertificate(keyPair, keybox, params, issuer, uid, securityLevel, signer)
+            (listOf(leaf) + if (attested) keybox.certificates else emptyList()).map { it.encoded }
         }
         return raw.onFailure { Logger.e("Failed to generate certificate chain", it) }.getOrNull()
     }
@@ -462,7 +575,7 @@ object CertificateGen {
         teeSet(4, params.blockMode)
         teeSet(6, params.padding)
         if (attestationVersion >= 100) teeSet(203, params.mgfDigest)
-        if (params.algorithm == Algorithm.EC && params.ecCurve != 0) teeTag(10, ASN1Integer(params.ecCurve.toLong()))
+        if (params.algorithm == Algorithm.EC) teeTag(10, ASN1Integer(params.ecCurve.toLong()))
         if (params.algorithm == Algorithm.RSA && params.rsaPublicExponent != null)
             teeTag(200, ASN1Integer(params.rsaPublicExponent))
         params.brand?.let { teeTag(710, DEROctetString(it)) }
