@@ -43,8 +43,8 @@ android {
         applicationId = "io.github.beakthoven.TrickyStoreOSS"
         minSdk = 29
         targetSdk = 37
-        versionCode = 209
-        versionName = "v3.1.0-199-compat.10"
+        versionCode = 210
+        versionName = "v3.1.0-199-compat.11"
 
         externalNativeBuild {
             cmake {
@@ -168,7 +168,7 @@ androidComponents {
 
         tasks.register<Zip>("zip${capitalized}") {
             dependsOn("prepareModuleFiles${capitalized}")
-            archiveFileName.set("TSOSS-3.1.0-199-compat.10-${capitalized}.zip")
+            archiveFileName.set("TSOSS-3.1.0-199-compat.11-${capitalized}.zip")
             destinationDirectory.set(project.rootDir.resolve("out"))
             from(tempModuleDir)
         }

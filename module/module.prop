@@ -1,6 +1,6 @@
 id=tricky_store
 name=Tricky Store OSS
-version=v3.1.0-199-compat.10
-versionCode=209
+version=v3.1.0-199-compat.11
+versionCode=210
 author=beakthoven; local compatibility integration
 description=TSOSS 199 with key-service behavior compatibility fixes.

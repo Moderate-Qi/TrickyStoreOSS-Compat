@@ -284,41 +284,129 @@ class SecurityLevelInterceptor(private val original: IKeystoreSecurityLevel, pri
         internal fun <T> withKeyLock(key: Key, action: () -> T): T =
             synchronized(usageLocks.computeIfAbsent(key) { Any() }, action)
 
+        private fun syncTrackedUsage(
+            params: CertificateGen.KeyGenParameters,
+            lifetime: Int?,
+            perBoot: Int?,
+        ) {
+            params.usageTracker.lifetimeRemaining = if (params.usageCountLimit > 0) lifetime else null
+            params.usageTracker.perBootRemaining = if (params.maxUsesPerBoot > 0) perBoot else null
+            params.usageTracker.initialized = true
+        }
+
+        private fun remainingFor(
+            key: Key,
+            params: CertificateGen.KeyGenParameters,
+        ): Pair<Int?, Int?> {
+            val tracker = params.usageTracker
+            if (keys[key]?.params === params) {
+                val lifetime =
+                    if (params.usageCountLimit > 0) {
+                        usageRemaining[key]
+                            ?: if (tracker.initialized) tracker.lifetimeRemaining else params.usageCountLimit
+                    } else {
+                        null
+                    }
+                val perBoot =
+                    if (params.maxUsesPerBoot > 0) {
+                        perBootRemaining[key]
+                            ?: if (tracker.initialized) tracker.perBootRemaining else params.maxUsesPerBoot
+                    } else {
+                        null
+                    }
+                return lifetime to perBoot
+            }
+            // Key instance is no longer active (retired on exhaustion or replaced under the same alias).
+            val lifetime =
+                if (params.usageCountLimit > 0) {
+                    if (tracker.initialized) tracker.lifetimeRemaining ?: 0 else 0
+                } else {
+                    null
+                }
+            val perBoot =
+                if (params.maxUsesPerBoot > 0) {
+                    if (tracker.initialized) tracker.perBootRemaining ?: 0 else 0
+                } else {
+                    null
+                }
+            return lifetime to perBoot
+        }
+
+        private fun ensureUsageAvailableLocked(
+            key: Key,
+            params: CertificateGen.KeyGenParameters,
+        ): Pair<Int?, Int?> {
+            val remaining = remainingFor(key, params)
+            val (lifetimeBefore, perBootBefore) = remaining
+            if ((params.usageCountLimit > 0 && (lifetimeBefore ?: 0) <= 0) ||
+                (params.maxUsesPerBoot > 0 && (perBootBefore ?: 0) <= 0)
+            ) {
+                throw ServiceSpecificException(KeymasterDefs.KM_ERROR_KEY_MAX_OPS_EXCEEDED, "Key usage limit exhausted")
+            }
+            return remaining
+        }
+
+        private fun consumeUsageLocked(
+            key: Key,
+            params: CertificateGen.KeyGenParameters,
+        ) {
+            val (lifetimeBefore, perBootBefore) = ensureUsageAvailableLocked(key, params)
+            // A running operation keeps its original key material across alias replacement.
+            // Consume its own remaining budget without altering or retiring the replacement key.
+            if (keys[key]?.params !== params) {
+                syncTrackedUsage(params, lifetimeBefore?.minus(1), perBootBefore?.minus(1))
+                return
+            }
+            val mapLifetimeBefore = usageRemaining[key]
+            val mapPerBootBefore = perBootRemaining[key]
+            if (params.usageCountLimit > 0) usageRemaining[key] = lifetimeBefore!! - 1
+            if (params.maxUsesPerBoot > 0) perBootRemaining[key] = perBootBefore!! - 1
+            val metadata = keys[key]?.response?.metadata
+            val oldAuthorizations = metadata?.authorizations
+            if (params.usageCountLimit > 0 && metadata != null) {
+                metadata.authorizations = oldAuthorizations?.map { auth ->
+                    if (auth.keyParameter.tag != Tag.USAGE_COUNT_LIMIT) auth else Authorization().apply {
+                        securityLevel = auth.securityLevel
+                        keyParameter = KeyParameter().apply {
+                            tag = Tag.USAGE_COUNT_LIMIT
+                            value = KeyParameterValue.integer(usageRemaining[key]!!)
+                        }
+                    }
+                }?.toTypedArray()
+            }
+            if (!persistUsageState(key)) {
+                if (metadata != null) metadata.authorizations = oldAuthorizations
+                if (mapLifetimeBefore == null) usageRemaining.remove(key) else usageRemaining[key] = mapLifetimeBefore
+                if (mapPerBootBefore == null) perBootRemaining.remove(key) else perBootRemaining[key] = mapPerBootBefore
+                throw ServiceSpecificException(ResponseCode.SYSTEM_ERROR, "Unable to persist key usage")
+            }
+            syncTrackedUsage(params, usageRemaining[key], perBootRemaining[key])
+            if (params.usageCountLimit > 0 && usageRemaining[key] == 0 && !cleanupKey(key.uid, key.alias))
+                throw ServiceSpecificException(ResponseCode.SYSTEM_ERROR, "Unable to retire exhausted key")
+        }
+
+        @Keep
+        fun <T> finishWithUsage(
+            key: Key?,
+            params: CertificateGen.KeyGenParameters,
+            action: () -> T,
+        ): T {
+            if (key == null || (params.usageCountLimit <= 0 && params.maxUsesPerBoot <= 0)) {
+                return action()
+            }
+            return withKeyLock(key) {
+                ensureUsageAvailableLocked(key, params)
+                val result = action()
+                consumeUsageLocked(key, params)
+                result
+            }
+        }
+
         @Keep
         fun consumeUsage(key: Key, params: CertificateGen.KeyGenParameters) {
+            if (params.usageCountLimit <= 0 && params.maxUsesPerBoot <= 0) return
             withKeyLock(key) {
-                // A running operation keeps its original key material across alias replacement.
-                // Its completion must not consume or retire the replacement key.
-                if (keys[key]?.params !== params) return@withKeyLock
-                val lifetimeBefore = usageRemaining[key]
-                val perBootBefore = perBootRemaining[key]
-                if ((params.usageCountLimit > 0 && (lifetimeBefore ?: params.usageCountLimit) <= 0) ||
-                    (params.maxUsesPerBoot > 0 && (perBootBefore ?: params.maxUsesPerBoot) <= 0)) {
-                    throw ServiceSpecificException(KeymasterDefs.KM_ERROR_KEY_MAX_OPS_EXCEEDED, "Key usage limit exhausted")
-                }
-                if (params.usageCountLimit > 0) usageRemaining[key] = (lifetimeBefore ?: params.usageCountLimit) - 1
-                if (params.maxUsesPerBoot > 0) perBootRemaining[key] = (perBootBefore ?: params.maxUsesPerBoot) - 1
-                val metadata = keys[key]?.response?.metadata
-                val oldAuthorizations = metadata?.authorizations
-                if (params.usageCountLimit > 0 && metadata != null) {
-                    metadata.authorizations = oldAuthorizations?.map { auth ->
-                        if (auth.keyParameter.tag != Tag.USAGE_COUNT_LIMIT) auth else Authorization().apply {
-                            securityLevel = auth.securityLevel
-                            keyParameter = KeyParameter().apply {
-                                tag = Tag.USAGE_COUNT_LIMIT
-                                value = KeyParameterValue.integer(usageRemaining[key]!!)
-                            }
-                        }
-                    }?.toTypedArray()
-                }
-                if (!persistUsageState(key)) {
-                    if (metadata != null) metadata.authorizations = oldAuthorizations
-                    if (lifetimeBefore == null) usageRemaining.remove(key) else usageRemaining[key] = lifetimeBefore
-                    if (perBootBefore == null) perBootRemaining.remove(key) else perBootRemaining[key] = perBootBefore
-                    throw ServiceSpecificException(ResponseCode.SYSTEM_ERROR, "Unable to persist key usage")
-                }
-                if (params.usageCountLimit > 0 && usageRemaining[key] == 0 && !cleanupKey(key.uid, key.alias))
-                    throw ServiceSpecificException(ResponseCode.SYSTEM_ERROR, "Unable to retire exhausted key")
+                consumeUsageLocked(key, params)
             }
         }
 
@@ -347,6 +435,11 @@ class SecurityLevelInterceptor(private val original: IKeystoreSecurityLevel, pri
             val k = Key(uid, alias)
             return withKeyLock(k) {
                 if (!PersistenceManager.deleteKey(uid, alias)) return@withKeyLock false
+                keys[k]?.params?.let { oldParams ->
+                    if (!oldParams.usageTracker.initialized) {
+                        syncTrackedUsage(oldParams, usageRemaining[k], perBootRemaining[k])
+                    }
+                }
                 (keys[k]?.response?.metadata?.key?.nspace
                     ?: patchedResponses[k]?.metadata?.key?.nspace)?.let { keysByNspace.remove(it, k) }
                 keys.remove(k)
@@ -721,6 +814,11 @@ class SecurityLevelInterceptor(private val original: IKeystoreSecurityLevel, pri
                 )
                 if (!saved) return@withKeyLock null
             }
+            keys[key]?.params?.let { oldParams ->
+                if (!oldParams.usageTracker.initialized) {
+                    syncTrackedUsage(oldParams, usageRemaining[key], perBootRemaining[key])
+                }
+            }
             previousNspace?.let { keysByNspace.remove(it, key) }
             patchedResponses.remove(key)
             grants.entries.removeIf { it.value.key == key }
@@ -730,6 +828,7 @@ class SecurityLevelInterceptor(private val original: IKeystoreSecurityLevel, pri
             keysByNspace[keyDescriptor.nspace] = key
             if (kgp.usageCountLimit > 0) usageRemaining[key] = kgp.usageCountLimit else usageRemaining.remove(key)
             if (kgp.maxUsesPerBoot > 0) perBootRemaining[key] = kgp.maxUsesPerBoot else perBootRemaining.remove(key)
+            syncTrackedUsage(kgp, usageRemaining[key], perBootRemaining[key])
             if (skipLeafHack) skipLeafHacks[key] = true else skipLeafHacks.remove(key)
             response
         } ?: return errorReply(ResponseCode.SYSTEM_ERROR, "Unable to persist generated key")
@@ -845,7 +944,11 @@ class SecurityLevelInterceptor(private val original: IKeystoreSecurityLevel, pri
                             buildResponse(pk.chain, pk.params, descriptor, pk.uid)
                         }
                     val key = Key(pk.uid, pk.alias)
-                    withKeyLock(key) {
+                    val restored = withKeyLock(key) {
+                        if (pk.params.usageCountLimit > 0 && (pk.useState?.lifetimeRemaining ?: 0) <= 0) {
+                            PersistenceManager.deleteKey(pk.uid, pk.alias)
+                            return@withKeyLock false
+                        }
                         keys[key] = Info(pk.keyPair, pk.secretKey, response, pk.params)
                         if (pk.keyPair != null) keyPairs[key] = Pair(pk.keyPair, pk.chain) else keyPairs.remove(key)
                         if (pk.nspace != 0L) keysByNspace[pk.nspace] = key
@@ -856,6 +959,7 @@ class SecurityLevelInterceptor(private val original: IKeystoreSecurityLevel, pri
                                 perBootRemaining[key] = if (state.bootIdentity == bootIdentity()) state.perBootRemaining ?: 0 else pk.params.maxUsesPerBoot
                             }
                         }
+                        syncTrackedUsage(pk.params, usageRemaining[key], perBootRemaining[key])
                         if (pk.ownerIdentityFingerprint != null) {
                             val normalized = metadata?.let { marshalKeyMetadata(it) }
                             val state = currentUseState(key, pk.params)
@@ -867,8 +971,13 @@ class SecurityLevelInterceptor(private val original: IKeystoreSecurityLevel, pri
                                 )
                             }
                         }
+                        true
                     }
-                    Logger.i("Restored persisted key uid=${pk.uid} alias=${pk.alias}")
+                    if (restored) {
+                        Logger.i("Restored persisted key uid=${pk.uid} alias=${pk.alias}")
+                    } else {
+                        Logger.i("Retired exhausted persisted key uid=${pk.uid} alias=${pk.alias}")
+                    }
                 }
                 raw.onFailure { Logger.e("Failed to restore persisted key uid=${pk.uid} alias=${pk.alias}", it) }
             }

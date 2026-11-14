@@ -196,6 +196,15 @@ object CertificateGen {
                     trustedUserPresenceRequired != true &&
                     trustedConfirmationRequired != true &&
                     unlockedDeviceRequired != true
+
+        class UsageTracker {
+            @Volatile var initialized: Boolean = false
+            @Volatile var lifetimeRemaining: Int? = null
+            @Volatile var perBootRemaining: Int? = null
+        }
+
+        // Per-key-instance shared usage state kept outside data-class primary properties.
+        internal val usageTracker = UsageTracker()
     }
 
     private data class EcCurveInfo(val curve: Int, val name: String, val size: Int)

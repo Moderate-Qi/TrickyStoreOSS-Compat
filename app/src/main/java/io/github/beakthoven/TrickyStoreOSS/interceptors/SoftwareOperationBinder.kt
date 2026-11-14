@@ -454,8 +454,9 @@ private constructor(
             checkActive()
             try {
                 checkInput(input)
-                val result = engine.finish(input, signature)
-                consumeUsage()
+                val result = SecurityLevelInterceptor.finishWithUsage(usageKey, keyParams) {
+                    engine.finish(input, signature)
+                }
                 // The supplied TEE80 routes every successful finish through its
                 // kFinishSign delay, including non-signature operations.
                 OperationLatency.after(OperationLatency.Kind.FINISH)
@@ -494,11 +495,6 @@ private constructor(
     private fun checkInput(data: ByteArray?) {
         if (data != null && data.size > MAX_RECEIVE_DATA)
             throw ServiceSpecificException(ResponseCode.TOO_MUCH_DATA, "Oversized input (${data.size}B)")
-    }
-
-    private fun consumeUsage() {
-        if (usageKey == null || (keyParams.usageCountLimit <= 0 && keyParams.maxUsesPerBoot <= 0)) return
-        SecurityLevelInterceptor.consumeUsage(usageKey, keyParams)
     }
 
     companion object {
