@@ -15,7 +15,7 @@
 
 ## 使用方式
 
-1. 从本仓库 Releases 下载 `TSOSS-3.1.0-199-compat.10-arm64.zip`。
+1. 从本仓库 Releases 下载 `TSOSS-3.1.0-199-compat.14-arm64.zip`。
 2. 在 SukiSU Ultra 中刷入，沿用自己的 keybox 和目标列表，然后重启。
 3. 使用 TrickyAddon 管理目标应用，新增应用默认选择“生成证书链（!）”。
 4. 日期管理可配合本系列 PIF 日期增强版，在 PIF WebUI 中选择并同步。
