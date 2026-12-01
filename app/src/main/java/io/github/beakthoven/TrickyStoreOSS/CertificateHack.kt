@@ -9,6 +9,7 @@ import android.hardware.security.keymint.KeyParameter
 import android.hardware.security.keymint.KeyParameterValue
 import android.hardware.security.keymint.Tag
 import android.system.keystore2.Authorization
+import io.github.beakthoven.TrickyStoreOSS.config.PkgConfig
 import io.github.beakthoven.TrickyStoreOSS.logging.Logger
 import java.io.ByteArrayInputStream
 import java.security.cert.Certificate
@@ -110,7 +111,7 @@ object CertificateHack {
                 ?: KeyBoxUtils.keyboxes.entries.firstOrNull()?.value
                 ?: throw UnsupportedOperationException("No keybox for algorithm: $algorithm")
         val strongBox = runCatching { ASN1Enumerated.getInstance(encodables[1]).value.toInt() == 2 }.getOrDefault(false)
-        val signing = (if (strongBox) StrongBoxSigner.signingKey(keybox) else null)
+        val signing = (if (strongBox && !PkgConfig.skipStrongBoxIntermediate(uid)) StrongBoxSigner.signingKey(keybox) else null)
             ?: Triple(keybox.keyPair, X509CertificateHolder(keybox.certificates[0].encoded).subject, keybox.certificates)
         val certs = LinkedList(signing.third)
         val builder =

@@ -60,6 +60,7 @@ put(CORE,'io/github/beakthoven/TrickyStoreOSS/config/PkgConfig.java','''package 
 public final class PkgConfig {
  public static final PkgConfig INSTANCE=new PkgConfig();
  public android.content.pm.IPackageManager getPm(){return null;}
+ public boolean skipStrongBoxIntermediate(int uid){return false;}
 }''')
 put(DISK,'io/github/beakthoven/TrickyStoreOSS/PersistenceManager.java','''package io.github.beakthoven.TrickyStoreOSS;
 public final class PersistenceManager {

@@ -2,8 +2,8 @@
   "project": "TrickyStoreOSS",
   "url": "https://github.com/beakthoven/TrickyStoreOSS",
   "base_commit": "dda5277d10b948ba6bec362252ec41f8bbbd9f97",
-  "local_version": "v3.1.0-199-compat.14",
-  "release_asset": "TSOSS-3.1.0-199-compat.14-arm64.zip",
+  "local_version": "v3.1.0-199-compat.15",
+  "release_asset": "TSOSS-3.1.0-199-compat.15-arm64.zip",
   "maintainer": "Moderate-Qi",
-  "prepared": "2026-12-01"
+  "prepared": "2026-12-02"
 }

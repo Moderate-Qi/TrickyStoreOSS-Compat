@@ -65,6 +65,7 @@ public final class PkgConfig {
    return null;
   });
  public android.content.pm.IPackageManager getPm(){return pm;}
+ public boolean skipStrongBoxIntermediate(int uid){return false;}
 }''')
 put(TEST, 'CertificateContract.java', '''
 import java.security.*;

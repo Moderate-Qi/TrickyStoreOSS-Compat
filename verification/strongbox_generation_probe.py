@@ -45,6 +45,7 @@ public final class Parcel {
 public final class PkgConfig {
  public static final PkgConfig INSTANCE = new PkgConfig();
  public static boolean target = true;
+ public static final java.util.Set<Integer> googleUids = new java.util.HashSet<>();
  private final android.content.pm.IPackageManager pm = (android.content.pm.IPackageManager) java.lang.reflect.Proxy.newProxyInstance(
   PkgConfig.class.getClassLoader(), new Class[]{android.content.pm.IPackageManager.class}, (p, m, a) -> {
    if (m.getName().equals("getPackagesForUid")) return new String[]{"contract.fixture"};
@@ -54,6 +55,7 @@ public final class PkgConfig {
  public android.content.pm.IPackageManager getPm(){ return pm; }
  public boolean needGenerate(int uid){ return target; }
  public boolean needHack(int uid){ return false; }
+ public boolean skipStrongBoxIntermediate(int uid){ return googleUids.contains(uid); }
 }
 ''',
     'io/github/beakthoven/TrickyStoreOSS/AndroidUtils.java': '''package io.github.beakthoven.TrickyStoreOSS;
@@ -346,6 +348,41 @@ public class StrongBoxGeneration {
         System.out.println(String.format(Locale.ROOT,
             "PASS: StrongBox P-256/RSA-2048 intercepted, RSA-4096/P-384/P-521 delegated, TEE unconstrained, keygenLatency=%.2fms signLatency=%.2fms",
             keygenElapsedNs / 1_000_000.0, signElapsedNs / 1_000_000.0));
+
+        // 7. Google attestation callers skip StrongBox intermediate on pathLen=0 RKP keybox and pass full PKIX
+        PkgConfig.googleUids.add(10123);
+        var pkixParams = new PKIXParameters(Set.of(new TrustAnchor(rootCert, null)));
+        pkixParams.setRevocationEnabled(false);
+        var validator = CertPathValidator.getInstance("PKIX");
+
+        var gmsGen = CertificateGen.INSTANCE.generateKeyPair(10123, kd.apply("gms-gen"), null, sbParams, 2);
+        if (gmsGen == null || gmsGen.getSecond().size() != 3 || hasStrongBoxMarker(gmsGen.getSecond())) {
+            throw new AssertionError("Google UID generateKeyPair must retain 3-cert RKP chain without StrongBox intermediate");
+        }
+        validator.validate(cf.generateCertPath(gmsGen.getSecond().subList(0, 2)), pkixParams);
+
+        var gmsHacked = CertificateHack.INSTANCE.hackCertificateChain(sbChain.toArray(new java.security.cert.Certificate[0]), 10123);
+        if (gmsHacked.length != 3 || hasStrongBoxMarker(Arrays.asList(gmsHacked))) {
+            throw new AssertionError("Google UID hackCertificateChain must retain 3-cert RKP chain without StrongBox intermediate");
+        }
+        validator.validate(cf.generateCertPath(Arrays.asList(gmsHacked).subList(0, 2)), pkixParams);
+
+        var gmsLegacy = CertificateGen.INSTANCE.generateChain(10123, sbParams, rootKey, 2);
+        if (gmsLegacy == null || gmsLegacy.size() != 3) {
+            throw new AssertionError("Google UID generateChain must retain 3-cert RKP chain");
+        }
+
+        var gmsReply = sbService.onPreTransact(binderTarget, 1, 0, 10123, 1, Parcel.of(kd.apply("gms-tx"), null, ecParams.apply(256, 1), 0, new byte[32]));
+        if (!(gmsReply instanceof BinderInterceptor.OverrideReply)) throw new AssertionError("Google UID StrongBox P-256 should still use software generation");
+        var gmsMeta = (KeyMetadata) ((BinderInterceptor.OverrideReply) gmsReply).getReply().readTypedObject(KeyMetadata.CREATOR);
+        var gmsTxChain = new ArrayList<java.security.cert.Certificate>();
+        gmsTxChain.add(cf.generateCertificate(new ByteArrayInputStream(gmsMeta.certificate)));
+        if (gmsMeta.certificateChain != null) gmsTxChain.addAll(cf.generateCertificates(new ByteArrayInputStream(gmsMeta.certificateChain)));
+        if (gmsTxChain.size() != 3 || hasStrongBoxMarker(gmsTxChain)) {
+            throw new AssertionError("Google UID SecurityLevelInterceptor StrongBox chain must stay PKIX-clean 3-cert");
+        }
+        validator.validate(cf.generateCertPath(gmsTxChain.subList(0, 2)), pkixParams);
+        System.out.println("PASS: Google Play Integrity UID retains PKIX-valid 3-cert RKP pathLen=0 StrongBox chain across Gen/Hack/IPC while non-Google retains StrongBox marker");
         System.out.println("PASS: production StrongBox/TEE generation, LeafHack, generateChain, O=StrongBox/CN marker, Google root, and untouched TEE RKP adjacency");
     }
 }

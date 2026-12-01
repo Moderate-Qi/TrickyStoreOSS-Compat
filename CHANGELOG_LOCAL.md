@@ -1,5 +1,14 @@
 # 增强更新记录
 
+## v3.1.0-199-compat.15
+
+基于 `v3.1.0-199-compat.14`（上游底包维持 `dda5277d10b948ba6bec362252ec41f8bbbd9f97`），修复 `pathLen=0` 的 RKP 密钥盒在 `compat.13/14` 下无法通过 Google Play Integrity 三绿的问题。
+
+- 在 `PkgConfig`、`CertificateGen` 与 `CertificateHack` 中新增 Google 认证生态调用方识别（`com.google.android.gms`、`com.android.vending`、`com.google.android.gsf`、`com.google.android.apps.walletnfcrel`）：上述系统包申请 `SecurityLevel.STRONGBOX` 证明时跳过 `StrongBoxSigner` 中间证书插层，直接保留 `pathLen=0` RKP 原始链结构以通过 Google 后端 RFC 5280 PKIX 路径长度校验（与 `compat.11` 行为一致）。
+- 其余非 Google 应用保持 `compat.14` 的 StrongBox 中间证书签发、参数边界门控（仅接管 `EC P-256` / `RSA-2048`）、`SKI`/`AKI` 扩展与离散安全芯片延迟分布，TEE 主链全程不动。
+
+增强维护：Moderate-Qi，2026-12-02。
+
 ## v3.1.0-199-compat.14
 
 基于 `v3.1.0-199-compat.13`（上游底包维持 `dda5277d10b948ba6bec362252ec41f8bbbd9f97`）继续强化 StrongBox 拟真行为与证书标准细节。

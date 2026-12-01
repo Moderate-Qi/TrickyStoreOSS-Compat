@@ -1,10 +1,16 @@
-# TS-OSS 199 兼容增强版 · v3.1.0-199-compat.14
+# TS-OSS 199 兼容增强版 · v3.1.0-199-compat.15
 
-下载文件：`TSOSS-3.1.0-199-compat.14-arm64.zip`
+下载文件：`TSOSS-3.1.0-199-compat.15-arm64.zip`
 
-以 TS-OSS 199（`dda5277`）及 `v3.1.0-199-compat.13` 为基础，在完整保留此前全部 `!` 模式兼容、限次密钥、StrongBox 中间证书支持与隐藏行为的前提下，进一步补齐 StrongBox 参数能力边界与耗时特征拟真。配合现有 keybox 和目标应用列表使用，覆盖更新继续沿用原配置。
+以 TS-OSS 199（`dda5277`）及 `v3.1.0-199-compat.14` 为基础，修复 `pathLen=0` 的 RKP 密钥盒因新增 StrongBox 中间证书违反 PKIX 路径长度约束而导致 Play Integrity 仅过 `BASIC` 的问题；在恢复 Play Integrity 三绿（`BASIC` + `DEVICE` + `STRONG`）的同时保留 StrongBox 拟真补强。配合现有 keybox 和目标应用列表使用，覆盖更新继续沿用原配置。
 
-## v3.1.0-199-compat.14 本轮强化
+## v3.1.0-199-compat.15 修复内容
+
+- **Google 认证体系直通原链（恢复 Play Integrity 三绿）**：当调用方为 `com.google.android.gms`、`com.android.vending`、`com.google.android.gsf` 或 `com.google.android.apps.walletnfcrel` 时，`CertificateGen` 与 `CertificateHack` 在 `SecurityLevel.STRONGBOX` 下跳过 `StrongBoxSigner` 插层，保持与 `compat.11` 一致的 `pathLen=0` RKP 合法 PKIX 链结构，解决 Google 服务端 `pathLenConstraint violated` 拒签。
+- **保留非 Google 应用 StrongBox 拟真补强**：其余应用仍沿用 `compat.14` 的 StrongBox 中间证书（含 `SubjectKeyIdentifier` 与 `AuthorityKeyIdentifier`）、标准参数门控（仅软件接管 `EC P-256` 与 `RSA-2048`，将 `RSA-4096` 等非常规参数交还真实 StrongBox HAL 拒绝）以及离散安全芯片耗时分布；TEE 主链保持原始结构不变。
+- **底层原生组件与启动脚本不变**：沿用经实机验证的 `libTrickyStoreOSS.so`、`libinject.so`、`daemon`、`post-fs-data.sh`、`service.sh`、`customize.sh` 及 `sepolicy.rule`。
+
+## v3.1.0-199-compat.14 增强回顾
 
 - **StrongBox 算法与尺寸边界对齐硬件**：在 `SecurityLevel.STRONGBOX (2)` 下，`!` 软生成与导入路径只接管 StrongBox 标准支持范围（EC `P-256` 与 RSA `2048`）；对 `RSA-4096`、非 `P-256` 曲线等非常规参数直接交还真实 StrongBox HAL 拒绝，消除 `StrongBox accepted RSA-4096` 特征告警。
 - **StrongBox 耗时区间对齐离散安全芯片**：新增 StrongBox 专属生成/导入/完成耗时档位，使生成稳高于 20ms、签名稳高于 3.2ms，而不改动 TEE 主链的任何延迟分布。

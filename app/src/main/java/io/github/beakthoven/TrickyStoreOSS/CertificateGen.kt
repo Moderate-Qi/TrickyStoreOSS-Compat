@@ -352,8 +352,7 @@ object CertificateGen {
                 } else if (attestKeyDescriptor != null) {
                     getAttestationKeyInfo(uid, attestKeyDescriptor, securityLevel)
                 } else {
-                    (if (securityLevel == 2) StrongBoxSigner.signingKey(keybox) else null)
-                        ?: Triple(keybox.keyPair, X509CertificateHolder(keybox.certificates[0].encoded).subject, keybox.certificates)
+                    resolveAttestationSigningKey(keybox, uid, securityLevel)
                 }
 
             val leaf = buildCertificate(keyPair, keybox, params, signing.second, uid, securityLevel, signing.first)
@@ -509,14 +508,28 @@ object CertificateGen {
             ?: EC_CURVES.firstOrNull { it.size == keySize }?.name
             ?: "secp256r1"
 
+    private fun resolveAttestationSigningKey(
+        keybox: KeyBox,
+        uid: Int,
+        securityLevel: Int,
+    ): Triple<KeyPair, X500Name, List<Certificate>> {
+        val intermediate =
+            if (securityLevel == 2 && !PkgConfig.skipStrongBoxIntermediate(uid)) {
+                StrongBoxSigner.signingKey(keybox)
+            } else {
+                null
+            }
+        return intermediate
+            ?: Triple(keybox.keyPair, X509CertificateHolder(keybox.certificates[0].encoded).subject, keybox.certificates)
+    }
+
     fun generateChain(uid: Int, params: KeyGenParameters, keyPair: KeyPair, securityLevel: Int = 1): List<ByteArray>? {
         val raw = runCatching {
             params.createdAtMs = params.createdAtMs ?: System.currentTimeMillis()
             val keybox = getKeyboxForAlgorithm(params.algorithm) ?: return null
             val attested = params.attestationChallenge != null
             val signing = if (attested) {
-                (if (securityLevel == 2) StrongBoxSigner.signingKey(keybox) else null)
-                    ?: Triple(keybox.keyPair, X509CertificateHolder(keybox.certificates[0].encoded).subject, keybox.certificates)
+                resolveAttestationSigningKey(keybox, uid, securityLevel)
             } else Triple(keyPair, params.certificateSubject ?: X500Name("CN=Android Keystore Key"), emptyList())
             val leaf = buildCertificate(keyPair, keybox, params, signing.second, uid, securityLevel, signing.first)
             (listOf(leaf) + signing.third).map { it.encoded }

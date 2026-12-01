@@ -243,6 +243,17 @@ object PkgConfig {
 
     fun needGenerate(callingUid: Int): Boolean = checkNeed(callingUid, Mode.GENERATE)
 
+    private val pkixStrictGooglePackages = setOf(
+        "com.google.android.gms",
+        "com.android.vending",
+        "com.google.android.gsf",
+        "com.google.android.apps.walletnfcrel",
+    )
+
+    /** Keep PKIX-strict Google attestation callers on the unmodified keybox chain (e.g. pathLen=0 RKP). */
+    fun skipStrongBoxIntermediate(callingUid: Int): Boolean =
+        packagesForUid(callingUid)?.any { it in pkixStrictGooglePackages } == true
+
     @Volatile private var globalPatchLevel: CustomPatchLevel? = null
 
     @Volatile private var packagePatchLevels: Map<String, CustomPatchLevel> = emptyMap()
