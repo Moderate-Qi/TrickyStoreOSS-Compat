@@ -109,10 +109,13 @@ object CertificateHack {
             KeyBoxUtils.keyboxes[algorithm]
                 ?: KeyBoxUtils.keyboxes.entries.firstOrNull()?.value
                 ?: throw UnsupportedOperationException("No keybox for algorithm: $algorithm")
-        val certs = LinkedList(keybox.certificates)
+        val strongBox = runCatching { ASN1Enumerated.getInstance(encodables[1]).value.toInt() == 2 }.getOrDefault(false)
+        val signing = (if (strongBox) StrongBoxSigner.signingKey(keybox) else null)
+            ?: Triple(keybox.keyPair, X509CertificateHolder(keybox.certificates[0].encoded).subject, keybox.certificates)
+        val certs = LinkedList(signing.third)
         val builder =
             X509v3CertificateBuilder(
-                X509CertificateHolder(certs[0].encoded).subject,
+                signing.second,
                 leafHolder.serialNumber,
                 leafHolder.notBefore,
                 leafHolder.notAfter,
@@ -125,19 +128,19 @@ object CertificateHack {
         }
         val leafDigest = leaf.sigAlgName.substringBefore("with", "SHA256")
         val keyboxSignerAlgo =
-            when (keybox.keyPair.private) {
+            when (signing.first.private) {
                 is java.security.interfaces.ECPrivateKey -> "ECDSA"
                 is java.security.interfaces.RSAPrivateKey -> "RSA"
                 else ->
                     throw UnsupportedOperationException(
-                        "Unsupported keybox signing key algorithm: ${keybox.keyPair.private.algorithm}"
+                        "Unsupported keybox signing key algorithm: ${signing.first.private.algorithm}"
                     )
             }
         certs.addFirst(
             JcaX509CertificateConverter()
                 .getCertificate(
                     builder.build(
-                        JcaContentSignerBuilder("${leafDigest}with$keyboxSignerAlgo").build(keybox.keyPair.private)
+                        JcaContentSignerBuilder("${leafDigest}with$keyboxSignerAlgo").build(signing.first.private)
                     )
                 )
         )

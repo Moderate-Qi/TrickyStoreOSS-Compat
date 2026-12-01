@@ -1,5 +1,15 @@
 # 增强更新记录
 
+## v3.1.0-199-compat.13
+
+基于 `v3.1.0-199-compat.11` 与本地 StrongBox 自签候选（`compat.12`），底包保持上游 `dda5277d10b948ba6bec362252ec41f8bbbd9f97`。
+
+- 新增 `StrongBoxSigner`，仅当证明请求运行在 `SecurityLevel.STRONGBOX (2)` 且原密钥盒中间证书未含 `StrongBox` 主题时，由密钥盒签发CA向下生成含 StrongBox 标记（`CN=Android Keystore StrongBox, O=StrongBox`）的中间证书并插入叶证书与密钥盒链之间；保留原有 Google 根锚点与 TEE 主链（`SecurityLevel.TRUSTED_ENVIRONMENT`）结构不动。
+- 按方案 B 放宽签发准入：支持 `basicConstraints >= 0`（含 `pathLen=0`）与携带 RKP 扩展（`1.3.6.1.4.1.11129.2.1.30`）的 CA 密钥盒，并按父证书与公钥哈希缓存派生的 StrongBox 中间签名器，避免重复生成密钥对。
+- 同时覆盖 `!` 生成模式（`CertificateGen.certificateChainForKey` / `generateChain`）与 LeafHack 模式（`CertificateHack.hackLeaf`），不停止 StrongBox HAL 服务、不改写 VINTF XML，确保开机解锁与现有检测兼容不受破坏。
+
+增强维护：Moderate-Qi，2026-12-01。
+
 ## v3.1.0-199-compat.11
 
 基于 `v3.1.0-199-compat.10`（上游底包 `dda5277d10b948ba6bec362252ec41f8bbbd9f97`）。

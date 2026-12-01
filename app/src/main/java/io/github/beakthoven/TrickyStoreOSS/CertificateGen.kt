@@ -352,7 +352,8 @@ object CertificateGen {
                 } else if (attestKeyDescriptor != null) {
                     getAttestationKeyInfo(uid, attestKeyDescriptor, securityLevel)
                 } else {
-                    Triple(keybox.keyPair, X509CertificateHolder(keybox.certificates[0].encoded).subject, keybox.certificates)
+                    (if (securityLevel == 2) StrongBoxSigner.signingKey(keybox) else null)
+                        ?: Triple(keybox.keyPair, X509CertificateHolder(keybox.certificates[0].encoded).subject, keybox.certificates)
                 }
 
             val leaf = buildCertificate(keyPair, keybox, params, signing.second, uid, securityLevel, signing.first)
@@ -513,11 +514,12 @@ object CertificateGen {
             params.createdAtMs = params.createdAtMs ?: System.currentTimeMillis()
             val keybox = getKeyboxForAlgorithm(params.algorithm) ?: return null
             val attested = params.attestationChallenge != null
-            val issuer = if (attested) X509CertificateHolder(keybox.certificates[0].encoded).subject
-                else params.certificateSubject ?: X500Name("CN=Android Keystore Key")
-            val signer = if (attested) keybox.keyPair else keyPair
-            val leaf = buildCertificate(keyPair, keybox, params, issuer, uid, securityLevel, signer)
-            (listOf(leaf) + if (attested) keybox.certificates else emptyList()).map { it.encoded }
+            val signing = if (attested) {
+                (if (securityLevel == 2) StrongBoxSigner.signingKey(keybox) else null)
+                    ?: Triple(keybox.keyPair, X509CertificateHolder(keybox.certificates[0].encoded).subject, keybox.certificates)
+            } else Triple(keyPair, params.certificateSubject ?: X500Name("CN=Android Keystore Key"), emptyList())
+            val leaf = buildCertificate(keyPair, keybox, params, signing.second, uid, securityLevel, signing.first)
+            (listOf(leaf) + signing.third).map { it.encoded }
         }
         return raw.onFailure { Logger.e("Failed to generate certificate chain", it) }.getOrNull()
     }
