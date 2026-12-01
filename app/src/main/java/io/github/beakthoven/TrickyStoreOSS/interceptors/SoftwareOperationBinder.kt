@@ -459,7 +459,10 @@ private constructor(
                 }
                 // The supplied TEE80 routes every successful finish through its
                 // kFinishSign delay, including non-signature operations.
-                OperationLatency.after(OperationLatency.Kind.FINISH)
+                OperationLatency.after(
+                    if (level == SecurityLevel.STRONGBOX) OperationLatency.Kind.FINISH_STRONGBOX
+                    else OperationLatency.Kind.FINISH
+                )
                 result
             } catch (e: ServiceSpecificException) {
                 throw e

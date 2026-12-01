@@ -83,6 +83,8 @@ fun main() {
     check(hasStrongBoxText(mid2) && hasStrongBoxOrg(mid2))
     mid2.verify(parent2.publicKey)
     check(mid2.basicConstraints == 0 && mid2.keyUsage[5])
+    check(mid2.getExtensionValue(Extension.subjectKeyIdentifier.id) != null)
+    check(mid2.getExtensionValue(Extension.authorityKeyIdentifier.id) != null)
     val leafKey = ecGen.generateKeyPair()
     val leaf2 = JcaX509CertificateConverter().getCertificate(
         JcaX509v3CertificateBuilder(
@@ -120,7 +122,45 @@ fun main() {
     check(rkpSigned.third.size == 3 && rkpSigned.third.last() === rkpRoot)
     rkpMid.verify(rkpCa0.publicKey)
     rkpCa0.verify(rkpRoot.publicKey)
+    check(rkpMid.getExtensionValue(Extension.subjectKeyIdentifier.id) != null)
+    check(rkpMid.getExtensionValue(Extension.authorityKeyIdentifier.id) != null)
     println("PASS 3: RKP + pathLen=0 CA produces verifiable StrongBox intermediate while keeping Google root anchor")
+
+    // 3b. RKP + pathLen=2 CA produces StrongBox intermediate with SKI/AKI and passes full PKIX path validation
+    val rkpKey2 = ecGen.generateKeyPair()
+    val rkpCa2 = makeCert(
+        issuerName = rkpRoot.subjectX500Principal,
+        subjectName = X500Principal("CN=Droid CA2 PathLen2, O=Google LLC"),
+        signerKey = rootKey,
+        subjectKey = rkpKey2,
+        caPathLen = 2,
+        rkp = true,
+    )
+    val rkpSigned2 = checkNotNull(StrongBoxSigner.signingKey(CertificateGen.KeyBox(rkpKey2, listOf(rkpCa2, rkpRoot))))
+    val rkpMid2 = rkpSigned2.third[0] as X509Certificate
+    check(rkpMid2.basicConstraints == 0 && rkpMid2.keyUsage[5])
+    check(rkpMid2.getExtensionValue(Extension.subjectKeyIdentifier.id) != null)
+    check(rkpMid2.getExtensionValue(Extension.authorityKeyIdentifier.id) != null)
+    val rkpLeafKey2 = ecGen.generateKeyPair()
+    val nowMs = System.currentTimeMillis()
+    val rkpLeaf2 = JcaX509CertificateConverter().getCertificate(
+        JcaX509v3CertificateBuilder(
+            rkpMid2.subjectX500Principal,
+            BigInteger.valueOf(999L),
+            Date(nowMs - 60_000L),
+            Date(nowMs + 86_400_000L),
+            X500Principal("CN=Android Keystore Key"),
+            rkpLeafKey2.public,
+        )
+            .addExtension(Extension.basicConstraints, true, BasicConstraints(false))
+            .addExtension(Extension.keyUsage, true, KeyUsage(KeyUsage.digitalSignature))
+            .build(JcaContentSignerBuilder("SHA256withECDSA").build(rkpSigned2.first.private)),
+    )
+    val cf = CertificateFactory.getInstance("X.509")
+    val certPath = cf.generateCertPath(listOf(rkpLeaf2, rkpMid2, rkpCa2))
+    val pkix = PKIXParameters(setOf(TrustAnchor(rkpRoot, null))).apply { isRevocationEnabled = false }
+    CertPathValidator.getInstance("PKIX").validate(certPath, pkix)
+    println("PASS 3b: RKP + pathLen=2 CA passes full PKIX CertPathValidator with SKI/AKI")
 
     // 4. RSA CA keybox also signs EC StrongBox intermediate properly
     val rsaRootKey = rsaGen.generateKeyPair()

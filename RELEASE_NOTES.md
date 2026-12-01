@@ -1,10 +1,17 @@
-# TS-OSS 199 兼容增强版 · v3.1.0-199-compat.13
+# TS-OSS 199 兼容增强版 · v3.1.0-199-compat.14
 
-下载文件：`TSOSS-3.1.0-199-compat.13-arm64.zip`
+下载文件：`TSOSS-3.1.0-199-compat.14-arm64.zip`
 
-以 TS-OSS 199（`dda5277`）及 `v3.1.0-199-compat.11` / `compat.12` 为基础，在完整保留此前全部 `!` 模式兼容、限次密钥与隐藏行为的前提下，新增对 StrongBox 证明中间证书主题的兼容支持，解决 Duck Detector 2026.12.01 新增的 StrongBox 检测异常。配合现有 keybox 和目标应用列表使用，覆盖更新继续沿用原配置。
+以 TS-OSS 199（`dda5277`）及 `v3.1.0-199-compat.13` 为基础，在完整保留此前全部 `!` 模式兼容、限次密钥、StrongBox 中间证书支持与隐藏行为的前提下，进一步补齐 StrongBox 参数能力边界与耗时特征拟真。配合现有 keybox 和目标应用列表使用，覆盖更新继续沿用原配置。
 
-## v3.1.0-199-compat.13 本轮更新
+## v3.1.0-199-compat.14 本轮强化
+
+- **StrongBox 算法与尺寸边界对齐硬件**：在 `SecurityLevel.STRONGBOX (2)` 下，`!` 软生成与导入路径只接管 StrongBox 标准支持范围（EC `P-256` 与 RSA `2048`）；对 `RSA-4096`、非 `P-256` 曲线等非常规参数直接交还真实 StrongBox HAL 拒绝，消除 `StrongBox accepted RSA-4096` 特征告警。
+- **StrongBox 耗时区间对齐离散安全芯片**：新增 StrongBox 专属生成/导入/完成耗时档位，使生成稳高于 20ms、签名稳高于 3.2ms，而不改动 TEE 主链的任何延迟分布。
+- **补全委托中间证书扩展**：为 `StrongBoxSigner` 签发的 `CN=Android Keystore StrongBox, O=StrongBox` 中间证书补齐 `SubjectKeyIdentifier` 与 `AuthorityKeyIdentifier` X.509 扩展（保留对 `pathLen>=0` 与 RKP keybox 的兼容，且 TEE 主链不动）。
+- **底层原生组件与启动脚本不变**：沿用经实机验证的 `libTrickyStoreOSS.so`、`libinject.so`、`daemon`、`post-fs-data.sh`、`service.sh`、`customize.sh` 及 `sepolicy.rule`。
+
+## v3.1.0-199-compat.13 更新回顾
 
 - **支持 StrongBox 证明中间证书自签（方案 B）**：针对 `SecurityLevel.STRONGBOX (2)` 的 `!` 模式与 LeafHack 证明请求，若当前密钥盒中间证书尚未携带 `StrongBox` 主题，则在原密钥盒签发 CA 下级签发 `CN=Android Keystore StrongBox, O=StrongBox` 中间证书（同时覆盖整串包含与 `O=StrongBox` 判定），保留原有 Google 根锚点。
 - **兼容 RKP 与 `pathLen=0` CA 密钥盒**：放宽 `compat.12` 对 RKP 扩展（`1.3.6.1.4.1.11129.2.1.30`）及 `basicConstraints == 0` 的拦截限制（仅要求有效的 CA 公私钥匹配且未禁止 `keyCertSign`），并缓存中间签名密钥避免重复开销；TEE 主链（`securityLevel == 1`）保持原链不变，不干扰 RKP 相邻性与四源一致性校验。
@@ -20,4 +27,3 @@
 - **补丁日期分别管理。** 支持系统、Vendor、Boot 日期配置及按应用设置，与 PIF 日期模式配合使用。
 - **保留现有配置。** 更新继续使用原有 keybox、目标应用列表和相关设置。
 
-# 

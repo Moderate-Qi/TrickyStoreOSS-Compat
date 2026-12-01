@@ -84,6 +84,19 @@ class SecurityLevelInterceptor(private val original: IKeystoreSecurityLevel, pri
             return params.purpose.isNotEmpty() && params.purpose.all { it in allowed }
         }
 
+        private fun softwareStrongBoxSupported(level: Int, params: CertificateGen.KeyGenParameters): Boolean {
+            if (level != SecurityLevel.STRONGBOX) return true
+            // Hardware StrongBox KeyMint accepts EC P-256 and RSA-2048; forward atypical
+            // sizes/curves (such as RSA-4096 or EC P-384/P-521) to the real HAL.
+            return when (params.algorithm) {
+                Algorithm.EC ->
+                    CertificateGen.effectiveKeySize(params) == 256 &&
+                        (params.ecCurveName == null || params.ecCurve == 1)
+                Algorithm.RSA -> params.keySize == 2048
+                else -> false
+            }
+        }
+
         private fun softwarePolicySupported(params: Array<KeyParameter>): Boolean {
             val noAuth = params.filter { it.tag == Tag.NO_AUTH_REQUIRED }
             if (noAuth.size != 1 || runCatching { !noAuth.single().value.boolValue }.getOrDefault(true)) return false
@@ -517,6 +530,7 @@ class SecurityLevelInterceptor(private val original: IKeystoreSecurityLevel, pri
                 if (!softwareAsymmetricPurposesSupported(kgp)) return@runCatching null
                 val pair = CertificateGen.importAsymmetricKey(callingUid, descriptor, kgp, keyData, level)
                     ?: return@runCatching null
+                if (!softwareStrongBoxSupported(level, kgp)) return@runCatching null
                 storeGeneratedKey(callingUid, descriptor, kgp, pair.first, null, pair.second,
                     PkgConfig.needHack(callingUid), imported = true)
             }.onFailure { Logger.e("Unable to handle imported attestation parent; forwarding", it) }.getOrNull()
@@ -619,6 +633,9 @@ class SecurityLevelInterceptor(private val original: IKeystoreSecurityLevel, pri
                             }
                         }
                         if (!softwareAsymmetricPurposesSupported(kgp)) {
+                            return Continue
+                        }
+                        if (!softwareStrongBoxSupported(level, kgp)) {
                             return Continue
                         }
                         val pair =
@@ -790,8 +807,10 @@ class SecurityLevelInterceptor(private val original: IKeystoreSecurityLevel, pri
         // The HAL's post-crypto wait finishes before keystore2 commits the new entry.
         // Keep the previous alias readable until this generation is ready to publish.
         OperationLatency.after(when {
+            imported && level == SecurityLevel.STRONGBOX -> OperationLatency.Kind.IMPORT_STRONGBOX
             imported -> OperationLatency.Kind.IMPORT
             kgp.algorithm == Algorithm.RSA -> OperationLatency.Kind.KEY_GEN_RSA
+            level == SecurityLevel.STRONGBOX -> OperationLatency.Kind.KEY_GEN_EC_STRONGBOX
             else -> OperationLatency.Kind.KEY_GEN_EC
         })
         val key = Key(callingUid, keyDescriptor.alias)

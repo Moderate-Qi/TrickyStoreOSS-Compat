@@ -1,5 +1,15 @@
 # 增强更新记录
 
+## v3.1.0-199-compat.14
+
+基于 `v3.1.0-199-compat.13`（上游底包维持 `dda5277d10b948ba6bec362252ec41f8bbbd9f97`）继续强化 StrongBox 拟真行为与证书标准细节。
+
+- StrongBox（`SecurityLevel.STRONGBOX`）模式下，仅在 `!` 软生成/导入路径承接标准能力范围（EC `P-256` 与 RSA `2048`），将 `RSA-4096` 与非 `P-256` 曲线等超出硬件能力的请求转发给真实 StrongBox HAL 处理，避免在 `!` 模式下错误接受 `RSA-4096` 暴露软实现特征。
+- 为 `StrongBoxSigner` 委托签发的 StrongBox 中间证书补全标准非关键 `SubjectKeyIdentifier` 与 `AuthorityKeyIdentifier` 扩展，并修正相关注释术语。
+- 为 `OperationLatency` 新增 StrongBox 专用延迟档位（`KEY_GEN_EC_STRONGBOX` 最低 24ms / 中位 45ms、`IMPORT_STRONGBOX` 最低 22ms / 中位 35ms、`FINISH_STRONGBOX` 最低 3.2ms / 中位 7.0ms），使耗时落在离散 SE 预期区间，同时保持 TEE 路径分布完全不变。
+
+增强维护：Moderate-Qi，2026-12-01。
+
 ## v3.1.0-199-compat.13
 
 基于 `v3.1.0-199-compat.11` 与本地 StrongBox 自签候选（`compat.12`），底包保持上游 `dda5277d10b948ba6bec362252ec41f8bbbd9f97`。
