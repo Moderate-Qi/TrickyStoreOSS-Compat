@@ -155,6 +155,18 @@ class SecurityLevelInterceptor(private val original: IKeystoreSecurityLevel, pri
 
         @Keep val grants = ConcurrentHashMap<Long, GrantInfo>()
 
+        private fun grantedAccessVector(key: Key, granteeUid: Int): Int? {
+            var found = false
+            var mask = 0
+            for (g in grants.values) {
+                if (g.key == key && g.granteeUid == granteeUid) {
+                    found = true
+                    mask = mask or g.accessVector
+                }
+            }
+            return if (found) mask else null
+        }
+
         @Keep
         fun resolveAuthorizedKey(uid: Int, descriptor: KeyDescriptor, action: AccessAction): AuthorizedKey? {
             val key: Key
@@ -170,9 +182,18 @@ class SecurityLevelInterceptor(private val original: IKeystoreSecurityLevel, pri
                     accessVector = OWNER_ACCESS
                 }
                 Domain.KEY_ID -> {
-                    key = keysByNspace[descriptor.nspace]?.takeIf { it.uid == uid } ?: return null
-                    provenance = DescriptorProvenance.KEY_ID_OWNER
-                    accessVector = OWNER_ACCESS
+                    val target = keysByNspace[descriptor.nspace] ?: return null
+                    key = target
+                    if (target.uid == uid) {
+                        provenance = DescriptorProvenance.KEY_ID_OWNER
+                        accessVector = OWNER_ACCESS
+                    } else {
+                        // Granted keys keep their owner UID in keysByNspace; resolve cross-UID
+                        // KEY_ID lookups via active grants for that key and calling UID.
+                        val grantedAccess = grantedAccessVector(target, uid) ?: return null
+                        provenance = DescriptorProvenance.GRANT
+                        accessVector = grantedAccess
+                    }
                 }
                 Domain.GRANT -> {
                     val grant = grants[descriptor.nspace]?.takeIf { it.granteeUid == uid } ?: return null
@@ -187,12 +208,18 @@ class SecurityLevelInterceptor(private val original: IKeystoreSecurityLevel, pri
                 if (descriptor.domain == Domain.GRANT && grants[descriptor.nspace]?.let {
                         it.granteeUid == uid && it.key == key
                     } != true) return@withKeyLock null
+                val effectiveAccess =
+                    if (descriptor.domain == Domain.KEY_ID && key.uid != uid) {
+                        grantedAccessVector(key, uid) ?: return@withKeyLock null
+                    } else {
+                        accessVector
+                    }
                 AuthorizedKey(
                     key,
                     keys[key],
                     provenance,
-                    accessVector,
-                    accessVector and action.permission != 0,
+                    effectiveAccess,
+                    effectiveAccess and action.permission != 0,
                 )
             }
         }
@@ -748,30 +775,45 @@ class SecurityLevelInterceptor(private val original: IKeystoreSecurityLevel, pri
             val raw = runCatching {
                 data.enforceInterface(IKeystoreSecurityLevel.DESCRIPTOR)
                 val keyDescriptor = data.readTypedObject(KeyDescriptor.CREATOR) ?: return@runCatching null
+                val secondDescriptor = data.readTypedObject(KeyDescriptor.CREATOR)
+                val isDelegatedAttestation = code == generateKeyTransaction && secondDescriptor != null
                 // A successful hardware generation/import replaces this alias too. Retire
                 // any previous service-owned key before publishing the new hardware reply.
                 if (!cleanupKey(callingUid, keyDescriptor.alias))
                     return@runCatching null
                 val metadata = reply.readTypedObject(KeyMetadata.CREATOR) ?: return@runCatching null
-                val chain =
-                    with(CertificateUtils) {
-                        val leaf = metadata.certificate?.toCertificate() ?: return@runCatching null
-                        val rest = metadata.certificateChain?.toCertificates() ?: emptyList()
-                        (listOf<Certificate>(leaf) + rest).toTypedArray()
-                    }
-                val patched = CertificateHack.hackCertificateChain(chain, callingUid)
-                metadata.putCertificateChain(patched).getOrThrow()
+                val key = Key(callingUid, keyDescriptor.alias)
+                if (isDelegatedAttestation) {
+                    // Keep delegated attestation leaf/chain signed by the hardware ATTEST_KEY intact;
+                    // overwriting with the keybox CA would break D1 child.verify(parent.publicKey).
+                    skipLeafHacks[key] = true
+                } else {
+                    val chain =
+                        with(CertificateUtils) {
+                            val leaf = metadata.certificate?.toCertificate() ?: return@runCatching null
+                            val rest = metadata.certificateChain?.toCertificates() ?: emptyList()
+                            (listOf<Certificate>(leaf) + rest).toTypedArray()
+                        }
+                    val patched = CertificateHack.hackCertificateChain(chain, callingUid)
+                    metadata.putCertificateChain(patched).getOrThrow()
+                }
                 metadata.authorizations = CertificateHack.patchAuthorizations(metadata.authorizations, callingUid)
                 val response =
                     KeyEntryResponse().apply {
                         this.metadata = metadata
                         iSecurityLevel = original
                     }
-                patchedResponses[Key(callingUid, keyDescriptor.alias)] = response
+                patchedResponses[key] = response
                 metadata.key?.nspace?.let { nspace ->
-                    if (nspace != 0L) keysByNspace[nspace] = Key(callingUid, keyDescriptor.alias)
+                    if (nspace != 0L) keysByNspace[nspace] = key
                 }
-                Logger.i("Patched key metadata code=$code uid=$callingUid alias=${keyDescriptor.alias}")
+                Logger.i(
+                    if (isDelegatedAttestation) {
+                        "Preserved delegated key metadata code=$code uid=$callingUid alias=${keyDescriptor.alias}"
+                    } else {
+                        "Patched key metadata code=$code uid=$callingUid alias=${keyDescriptor.alias}"
+                    }
+                )
                 typedReply(metadata)
             }
             val result = raw.onFailure { Logger.e("patch generateKey reply", it) }.getOrNull()
@@ -806,12 +848,16 @@ class SecurityLevelInterceptor(private val original: IKeystoreSecurityLevel, pri
         } ?: return errorReply(ResponseCode.SYSTEM_ERROR, "Unable to verify key owner identity")
         // The HAL's post-crypto wait finishes before keystore2 commits the new entry.
         // Keep the previous alias readable until this generation is ready to publish.
+        val attested = kgp.attestationChallenge != null
         OperationLatency.after(when {
             imported && level == SecurityLevel.STRONGBOX -> OperationLatency.Kind.IMPORT_STRONGBOX
             imported -> OperationLatency.Kind.IMPORT
-            kgp.algorithm == Algorithm.RSA -> OperationLatency.Kind.KEY_GEN_RSA
-            level == SecurityLevel.STRONGBOX -> OperationLatency.Kind.KEY_GEN_EC_STRONGBOX
-            else -> OperationLatency.Kind.KEY_GEN_EC
+            kgp.algorithm == Algorithm.RSA && attested -> OperationLatency.Kind.KEY_GEN_RSA_ATTESTED
+            kgp.algorithm == Algorithm.RSA -> OperationLatency.Kind.KEY_GEN_RSA_PLAIN
+            level == SecurityLevel.STRONGBOX && attested -> OperationLatency.Kind.KEY_GEN_EC_STRONGBOX
+            level == SecurityLevel.STRONGBOX -> OperationLatency.Kind.KEY_GEN_EC_STRONGBOX_PLAIN
+            attested -> OperationLatency.Kind.KEY_GEN_EC_ATTESTED
+            else -> OperationLatency.Kind.KEY_GEN_EC_PLAIN
         })
         val key = Key(callingUid, keyDescriptor.alias)
         val result = withKeyLock(key) {

@@ -15,12 +15,15 @@ with zipfile.ZipFile(a.apk) as z:
     dex=[n for n in z.namelist() if n.startswith('classes') and n.endswith('.dex')]
     if dex!=['classes.dex']:raise SystemExit('Expected a single release DEX')
     files['classes.dex']=z.read('classes.dex')
+def read_lf(path: Path) -> bytes:
+    return path.read_bytes().replace(b'\r\n', b'\n')
+
 for name in ('module.prop','post-fs-data.sh'):
-    files[name]=(root/'module'/name).read_bytes()
-files['customize.sh']=(root/'publication/module-template/customize.sh').read_bytes()
+    files[name]=read_lf(root/'module'/name)
+files['customize.sh']=read_lf(root/'publication/module-template/customize.sh')
 for name in ('LICENSE','NOTICE','NOTICE.md'):
-    files[name]=(root/name).read_bytes()
-files['LOCAL_BUILD.md']=(root/'CHANGELOG_LOCAL.md').read_bytes()
+    files[name]=read_lf(root/name) if name=='NOTICE.md' else (root/name).read_bytes()
+files['LOCAL_BUILD.md']=read_lf(root/'CHANGELOG_LOCAL.md')
 a.output.parent.mkdir(parents=True,exist_ok=True)
 with zipfile.ZipFile(a.output,'x',zipfile.ZIP_DEFLATED) as z:
     for name,data in sorted(files.items()):

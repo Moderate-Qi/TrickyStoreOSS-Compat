@@ -1,8 +1,15 @@
-# TS-OSS 199 兼容增强版 · v3.1.0-199-compat.15
+# TS-OSS 199 兼容增强版 · v3.1.0-199-compat.16
 
-下载文件：`TSOSS-3.1.0-199-compat.15-arm64.zip`
+下载文件：`TSOSS-3.1.0-199-compat.16-arm64.zip`
 
-以 TS-OSS 199（`dda5277`）及 `v3.1.0-199-compat.14` 为基础，修复 `pathLen=0` 的 RKP 密钥盒因新增 StrongBox 中间证书违反 PKIX 路径长度约束而导致 Play Integrity 仅过 `BASIC` 的问题；在恢复 Play Integrity 三绿（`BASIC` + `DEVICE` + `STRONG`）的同时保留 StrongBox 拟真补强。配合现有 keybox 和目标应用列表使用，覆盖更新继续沿用原配置。
+以 TS-OSS 199（`dda5277`）及 `v3.1.0-199-compat.15` 为基础，新增针对 `KeyStore Killer 1.5` 跨应用读取（`异常 K`）、委托证明改签破坏（`异常 D`）与生成/操作耗时摇奖波动（`异常 T`/`D`）的最小 Kotlin 层修复；在不改 native 与系统配置的前提下，兼顾 `KeyStore Killer 1.5`、Duck Detector、春秋检测、TEE 检测 demo 77 项、Trust Attestor 1.5 与 Google Play Integrity 三绿。配合现有 keybox 和目标应用列表使用，覆盖更新继续沿用原配置。
+
+## v3.1.0-199-compat.16 修复内容
+
+- **修复跨 UID `KEY_ID` 授权解析（消除 `异常 K`）**：`SecurityLevelInterceptor.resolveAuthorizedKey` 支持通过活动 `grants` 记录解析跨 UID 的 `Domain.KEY_ID` 授权并在锁内复核权限掩码；`Keystore2Interceptor` 后置读入同步补全 `keysByNspace` 映射，保障孤立服务进程在 `GRANT -> KEY_ID` 链路上拿到完全一致的响应与密钥能力。
+- **保留硬件委托证明原始签名链（消除 `异常 D` 委托验签失败）**：`SecurityLevelInterceptor.onPostTransact` 识别 `generateKey` 中的 `attestationKeyDescriptor`，对委托生成子密钥跳过 `CertificateHack.hackCertificateChain` 并标记 `skipLeafHacks[key] = true`，防止用 keybox CA 覆写父 `ATTEST_KEY` 私钥签名；同步修复 `Keystore2Interceptor.getKeyEntry` 前后钩子防止缓存未命中时二次改签。
+- **分化有/无挑战生成耗时并消除尾部尖峰（消除 `异常 T` 与 `异常 D` 时序波动）**：在 `OperationLatency` 与 `SecurityLevelInterceptor.storeGeneratedKey` 中按 `attestationChallenge` 存在与否区分为 `PLAIN` 与 `ATTESTED` 生成档位（`EC`、`StrongBox EC`、`RSA`），保证挑战差值恒正且显著大于裸 Binder 往返；移除 `BEGIN`/`UPDATE`/`FINISH`/`FINISH_STRONGBOX` 及新生成档位的 `2.5x` 极端尾部尖峰并收紧分布边界。
+- **底层原生组件与启动脚本不变**：沿用经实机验证的 `libTrickyStoreOSS.so`、`libinject.so`、`daemon`、`post-fs-data.sh`、`service.sh`、`customize.sh` 及 `sepolicy.rule`。
 
 ## v3.1.0-199-compat.15 修复内容
 

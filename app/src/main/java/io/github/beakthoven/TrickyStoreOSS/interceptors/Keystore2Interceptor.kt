@@ -310,7 +310,9 @@ object Keystore2Interceptor : BaseKeystoreInterceptor() {
                     PkgConfig.needHack(callingUid) -> {
                         if (SecurityLevelInterceptor.shouldSkipLeafHackFor(callingUid, descriptor)) {
                             Logger.i("skip leaf hack for uid=$callingUid alias=$aliasLabel")
-                            val response = SecurityLevelInterceptor.findGeneratedKey(callingUid, descriptor)?.response
+                            val response =
+                                SecurityLevelInterceptor.findGeneratedKey(callingUid, descriptor)?.response
+                                    ?: SecurityLevelInterceptor.resolvePatchedResponse(callingUid, descriptor)
                             if (response != null) {
                                 Logger.d("Found generated response for uid=$callingUid alias=$aliasLabel")
                                 safeTypedObjectReply(response, "skipLeafHack")
@@ -556,13 +558,19 @@ object Keystore2Interceptor : BaseKeystoreInterceptor() {
                     val presentationUid = cachedKey?.uid ?: callingUid
                     val cached = cachedKey?.let { SecurityLevelInterceptor.patchedResponses[it] }
                     if (cached != null) return createTypedObjectReply(cached)
+                    if (cachedKey != null && SecurityLevelInterceptor.skipLeafHacks[cachedKey] == true) return Skip
                     val chain = CertificateUtils.run { response.getCertificateChain() }
                     if (chain != null) {
                         val newChain = CertificateHack.hackCertificateChain(chain, presentationUid)
                         response.putCertificateChain(newChain).getOrThrow()
                         response.metadata?.authorizations =
                             CertificateHack.patchAuthorizations(response.metadata?.authorizations, presentationUid)
-                        if (cachedKey != null) SecurityLevelInterceptor.patchedResponses[cachedKey] = response
+                        if (cachedKey != null) {
+                            SecurityLevelInterceptor.patchedResponses[cachedKey] = response
+                            response.metadata?.key?.nspace?.let { nspace ->
+                                if (nspace != 0L) SecurityLevelInterceptor.keysByNspace[nspace] = cachedKey
+                            }
+                        }
                         Logger.d("Hacked certificate for uid=$callingUid")
                         return createTypedObjectReply(response)
                     }
