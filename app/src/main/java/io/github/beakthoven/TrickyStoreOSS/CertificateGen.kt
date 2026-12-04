@@ -338,21 +338,22 @@ object CertificateGen {
             }
 
             params.createdAtMs = params.createdAtMs ?: System.currentTimeMillis()
-            val keybox = getKeyboxForAlgorithm(params.algorithm) ?: return null
+            val attested = params.attestationChallenge != null
+            val keybox = resolveKeyboxForRequest(params.algorithm, if (attested) securityLevel else 1) ?: return null
             if (keybox.certificates.isEmpty()) {
                 Logger.e("Keybox has no certificates")
                 return null
             }
 
             val signing =
-                if (params.attestationChallenge == null) {
+                if (!attested) {
                     // An ATTEST_KEY created without a challenge is a self-signed CA, not an
                     // attestation of that key. Its later children use this stored certificate.
                     Triple(keyPair, params.certificateSubject ?: X500Name("CN=Android Keystore Key"), emptyList())
                 } else if (attestKeyDescriptor != null) {
                     getAttestationKeyInfo(uid, attestKeyDescriptor, securityLevel)
                 } else {
-                    resolveAttestationSigningKey(keybox, uid, securityLevel)
+                    resolveAttestationSigningKey(keybox)
                 }
 
             val leaf = buildCertificate(keyPair, keybox, params, signing.second, uid, securityLevel, signing.first)
@@ -368,7 +369,7 @@ object CertificateGen {
         return raw.onFailure { Logger.e("Failed to generate key pair with certificates", it) }.getOrNull()
     }
 
-    private fun getKeyboxForAlgorithm(algorithm: Int): KeyBox? {
+    private fun resolveKeyboxForRequest(algorithm: Int, securityLevel: Int): KeyBox? {
         val name =
             when (algorithm) {
                 Algorithm.EC -> KeyProperties.KEY_ALGORITHM_EC
@@ -380,7 +381,7 @@ object CertificateGen {
                     null
                 }
             } ?: return null
-        return KeyBoxUtils.keyboxes[name] ?: KeyBoxUtils.keyboxes.values.firstOrNull()
+        return StrongBoxSigner.resolveKeybox(name, securityLevel, KeyBoxUtils.keyboxes)?.keybox
     }
 
     private fun getAttestationKeyInfo(
@@ -508,28 +509,17 @@ object CertificateGen {
             ?: EC_CURVES.firstOrNull { it.size == keySize }?.name
             ?: "secp256r1"
 
-    private fun resolveAttestationSigningKey(
-        keybox: KeyBox,
-        uid: Int,
-        securityLevel: Int,
-    ): Triple<KeyPair, X500Name, List<Certificate>> {
-        val intermediate =
-            if (securityLevel == 2 && !PkgConfig.skipStrongBoxIntermediate(uid)) {
-                StrongBoxSigner.signingKey(keybox)
-            } else {
-                null
-            }
-        return intermediate
-            ?: Triple(keybox.keyPair, X509CertificateHolder(keybox.certificates[0].encoded).subject, keybox.certificates)
-    }
+    private fun resolveAttestationSigningKey(keybox: KeyBox): Triple<KeyPair, X500Name, List<Certificate>> =
+        Triple(keybox.keyPair, X509CertificateHolder(keybox.certificates[0].encoded).subject, keybox.certificates)
 
     fun generateChain(uid: Int, params: KeyGenParameters, keyPair: KeyPair, securityLevel: Int = 1): List<ByteArray>? {
         val raw = runCatching {
             params.createdAtMs = params.createdAtMs ?: System.currentTimeMillis()
-            val keybox = getKeyboxForAlgorithm(params.algorithm) ?: return null
             val attested = params.attestationChallenge != null
+            val keybox = resolveKeyboxForRequest(params.algorithm, if (attested) securityLevel else 1) ?: return null
+            if (keybox.certificates.isEmpty()) return null
             val signing = if (attested) {
-                resolveAttestationSigningKey(keybox, uid, securityLevel)
+                resolveAttestationSigningKey(keybox)
             } else Triple(keyPair, params.certificateSubject ?: X500Name("CN=Android Keystore Key"), emptyList())
             val leaf = buildCertificate(keyPair, keybox, params, signing.second, uid, securityLevel, signing.first)
             (listOf(leaf) + signing.third).map { it.encoded }

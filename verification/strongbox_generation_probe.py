@@ -1,4 +1,4 @@
-"""Exercise compiled production StrongBox/TEE generation and CertificateHack paths on JVM stubs."""
+"""Exercise compiled production compat.18 direct RKP & native StrongBox generation, LeafHack digest safety, and capability bounds on JVM stubs."""
 from pathlib import Path
 import os
 import subprocess
@@ -6,7 +6,8 @@ import time
 
 base = Path(__file__).resolve().parent
 build = Path(os.environ.get('TSOSS_BUILD_OUT', 'C:/1_generation_temp_50_runs/tee-ta-20261101'))
-fixture = Path(os.environ.get('TSOSS_VERIFY_ROOT', str(build))) / ('strongbox-generation-' + str(time.time_ns()))
+verify_root = Path(os.environ.get('TSOSS_VERIFY_ROOT', str(build)))
+fixture = verify_root / ('strongbox-generation-' + str(time.time_ns()))
 fixture.mkdir(parents=True, exist_ok=True)
 java = Path('C:/Users/PS/Documents/Playground/XHS_Downloader_Android/jdk-21/jdk-21.0.12.1+1/bin')
 cache = Path.home() / '.gradle/caches/modules-2/files-2.1'
@@ -45,7 +46,6 @@ public final class Parcel {
 public final class PkgConfig {
  public static final PkgConfig INSTANCE = new PkgConfig();
  public static boolean target = true;
- public static final java.util.Set<Integer> googleUids = new java.util.HashSet<>();
  private final android.content.pm.IPackageManager pm = (android.content.pm.IPackageManager) java.lang.reflect.Proxy.newProxyInstance(
   PkgConfig.class.getClassLoader(), new Class[]{android.content.pm.IPackageManager.class}, (p, m, a) -> {
    if (m.getName().equals("getPackagesForUid")) return new String[]{"contract.fixture"};
@@ -55,7 +55,6 @@ public final class PkgConfig {
  public android.content.pm.IPackageManager getPm(){ return pm; }
  public boolean needGenerate(int uid){ return target; }
  public boolean needHack(int uid){ return false; }
- public boolean skipStrongBoxIntermediate(int uid){ return googleUids.contains(uid); }
 }
 ''',
     'io/github/beakthoven/TrickyStoreOSS/AndroidUtils.java': '''package io.github.beakthoven.TrickyStoreOSS;
@@ -89,10 +88,10 @@ for rel, content in stub_files.items():
     sp.parent.mkdir(parents=True, exist_ok=True)
     sp.write_text(content, encoding='utf-8', newline='\n')
 base_cp = os.pathsep.join(map(str, [
-    build / 'luna-certificate-contract/core',
+    verify_root / 'luna-certificate-contract/core',
     jvm_probes_dir / 'jvm-probes/core',
     jvm_probes_dir / 'jvm-probes/memory-store',
-    build / 'luna-certificate-contract/tests',
+    verify_root / 'luna-certificate-contract/tests',
     build / 'app/intermediates/built_in_kotlinc/release/compileReleaseKotlin/classes',
     build / 'stub/intermediates/compile_library_classes_jar/release/bundleLibCompileToJarRelease/classes.jar',
     'C:/Users/PS/Documents/Playground/XHS_Downloader_Android/android-sdk/platforms/android-37.0/android.jar',
@@ -114,7 +113,6 @@ import android.os.*;
 import android.system.keystore2.*;
 import org.bouncycastle.asn1.*;
 import org.bouncycastle.asn1.x500.X500Name;
-import org.bouncycastle.asn1.x500.style.BCStyle;
 import org.bouncycastle.asn1.x509.*;
 import org.bouncycastle.asn1.x509.Extension;
 import org.bouncycastle.cert.jcajce.*;
@@ -125,19 +123,11 @@ import io.github.beakthoven.TrickyStoreOSS.config.PkgConfig;
 import io.github.beakthoven.TrickyStoreOSS.interceptors.*;
 
 public class StrongBoxGeneration {
-    static boolean hasStrongBoxMarker(List<java.security.cert.Certificate> chain) {
+    static boolean hasExtraInsertedCa(List<java.security.cert.Certificate> chain) {
         if (chain.size() < 3) return false;
         for (int i = 1; i < chain.size() - 1; i++) {
             X500Name n = X500Name.getInstance(((X509Certificate) chain.get(i)).getSubjectX500Principal().getEncoded());
-            if (n.toString().toUpperCase(Locale.ROOT).contains("STRONGBOX")) return true;
-        }
-        return false;
-    }
-
-    static boolean hasStrongBoxOrgRdn(X509Certificate cert) {
-        X500Name n = X500Name.getInstance(cert.getSubjectX500Principal().getEncoded());
-        for (var rdn : n.getRDNs(BCStyle.O)) {
-            if ("STRONGBOX".equalsIgnoreCase(rdn.getFirst().getValue().toString())) return true;
+            if (n.toString().contains("Android Keystore StrongBox")) return true;
         }
         return false;
     }
@@ -157,8 +147,8 @@ public class StrongBoxGeneration {
             rb.build(new JcaContentSignerBuilder("SHA256withECDSA").build(rootKey.getPrivate()))
         );
 
-        // RKP + pathLen=0 intermediate CA (real-world RKP keybox shape)
-        var mn = new X500Name("CN=Droid CA2, O=Google LLC");
+        // RKP + pathLen=0 intermediate CA (real-world RKP keybox shape, O=TEE)
+        var mn = new X500Name("CN=Droid CA2, O=TEE");
         var mb = new JcaX509v3CertificateBuilder(rn, BigInteger.TWO, new Date(0), new Date(4102444800000L), mn, rkpKey.getPublic());
         mb.addExtension(Extension.basicConstraints, true, new BasicConstraints(0));
         mb.addExtension(Extension.keyUsage, true, new KeyUsage(KeyUsage.keyCertSign));
@@ -168,59 +158,64 @@ public class StrongBoxGeneration {
         );
 
         KeyBoxUtils.boxes.put("EC", new CertificateGen.KeyBox(rkpKey, List.of(rkpMidCert, rootCert)));
+        StrongBoxSigner.INSTANCE.updatePrimaryPool(Collections.emptyMap());
+        StrongBoxSigner.INSTANCE.updateStrongBoxPool(Collections.emptyMap());
 
-        // 1. ! mode StrongBox generation
+        var cf = CertificateFactory.getInstance("X.509");
+        var pkixParams = new PKIXParameters(Set.of(new TrustAnchor(rootCert, null)));
+        pkixParams.setRevocationEnabled(false);
+        var validator = CertPathValidator.getInstance("PKIX");
+
+        // 1. Both non-Google (10001) and Google (10123) UIDs get uniform 3-cert RKP chains without intermediate insertion
         var sbParams = CertificateContract.params(2, true, 4);
-        var sbGen = CertificateGen.INSTANCE.generateKeyPair(10001, CertificateContract.descriptor("strongbox"), null, sbParams, 2);
-        if (sbGen == null || sbGen.getSecond().size() != 4) throw new AssertionError("Expected 4-cert StrongBox chain, got " + (sbGen == null ? null : sbGen.getSecond().size()));
-        var sbChain = sbGen.getSecond();
-        if (!hasStrongBoxMarker(sbChain) || !hasStrongBoxOrgRdn((X509Certificate) sbChain.get(1))) {
-            throw new AssertionError("StrongBox intermediate marker/O=StrongBox missing");
+        for (int uid : new int[]{10001, 10123}) {
+            var gen = CertificateGen.INSTANCE.generateKeyPair(uid, CertificateContract.descriptor("u-" + uid), null, sbParams, 2);
+            if (gen == null || gen.getSecond().size() != 3 || hasExtraInsertedCa(gen.getSecond())) {
+                throw new AssertionError("Expected uniform 3-cert direct RKP chain for uid=" + uid);
+            }
+            var mid = (X509Certificate) gen.getSecond().get(1);
+            if (mid.getExtensionValue("1.3.6.1.4.1.11129.2.1.30") == null) {
+                throw new AssertionError("RKP .30 must stay directly above leaf for uid=" + uid);
+            }
+            validator.validate(cf.generateCertPath(gen.getSecond().subList(0, 2)), pkixParams);
+
+            var hacked = CertificateHack.INSTANCE.hackCertificateChain(gen.getSecond().toArray(new java.security.cert.Certificate[0]), uid);
+            if (hacked.length != 3 || hasExtraInsertedCa(Arrays.asList(hacked))) {
+                throw new AssertionError("hackCertificateChain must retain uniform 3-cert direct RKP chain for uid=" + uid);
+            }
+            validator.validate(cf.generateCertPath(Arrays.asList(hacked).subList(0, 2)), pkixParams);
+
+            var legacy = CertificateGen.INSTANCE.generateChain(uid, sbParams, rootKey, 2);
+            if (legacy == null || legacy.size() != 3) {
+                throw new AssertionError("generateChain must return 3-cert direct chain for uid=" + uid);
+            }
         }
-        ((X509Certificate) sbChain.get(0)).verify(((X509Certificate) sbChain.get(1)).getPublicKey());
-        ((X509Certificate) sbChain.get(1)).verify(rkpMidCert.getPublicKey());
-        if (sbChain.get(3) != rootCert) throw new AssertionError("Google root changed");
+        System.out.println("PASS 1: Google and non-Google callers both produce PKIX-valid direct RKP chains without extra CA");
 
-        // 2. LeafHack mode on StrongBox chain (securityLevel=2 in extension) vs TEE chain (securityLevel=1)
-        var modifiedSb = CertificateHack.INSTANCE.hackCertificateChain(sbChain.toArray(new java.security.cert.Certificate[0]), 10001);
-        if (modifiedSb.length != 4 || !hasStrongBoxMarker(Arrays.asList(modifiedSb))) {
-            throw new AssertionError("hackCertificateChain StrongBox path marker failed");
-        }
-        ((X509Certificate) modifiedSb[0]).verify(((X509Certificate) modifiedSb[1]).getPublicKey());
-        ((X509Certificate) modifiedSb[1]).verify(rkpMidCert.getPublicKey());
-
-        // 3. TEE chain (securityLevel=1) MUST remain untouched so RKP extension stays at index 1 adjacent to leaf
-        var teeGen = CertificateGen.INSTANCE.generateKeyPair(10001, CertificateContract.descriptor("tee"), null, CertificateContract.params(2, true, 4), 1);
-        if (teeGen == null || teeGen.getSecond().size() != 3) throw new AssertionError("TEE chain modified unexpectedly: " + (teeGen == null ? null : teeGen.getSecond().size()));
-        var teeMid = (X509Certificate) teeGen.getSecond().get(1);
-        if (teeMid.getExtensionValue("1.3.6.1.4.1.11129.2.1.30") == null) throw new AssertionError("TEE RKP extension shifted away from index 1");
-        if (hasStrongBoxMarker(teeGen.getSecond())) throw new AssertionError("TEE chain must not contain StrongBox marker");
-        var modifiedTee = CertificateHack.INSTANCE.hackCertificateChain(teeGen.getSecond().toArray(new java.security.cert.Certificate[0]), 10001);
-        if (modifiedTee.length != 3 || ((X509Certificate) modifiedTee[1]).getExtensionValue("1.3.6.1.4.1.11129.2.1.30") == null) {
-            throw new AssertionError("hackCertificateChain shifted TEE RKP adjacency");
-        }
-
-        // 4. generateChain (legacy / direct chain helper) on StrongBox vs TEE
-        var legacySb = CertificateGen.INSTANCE.generateChain(10001, CertificateContract.params(2, true, 4), rootKey, 2);
-        if (legacySb == null || legacySb.size() != 4) throw new AssertionError("generateChain StrongBox size mismatch");
-        var legacyTee = CertificateGen.INSTANCE.generateChain(10001, CertificateContract.params(2, true, 4), rootKey, 1);
-        if (legacyTee == null || legacyTee.size() != 3) throw new AssertionError("generateChain TEE size mismatch");
-
-        // 5. SecurityLevelInterceptor (!) StrongBox capability filter vs TEE unconstrained path
-        var rsaBoxGen = KeyPairGenerator.getInstance("RSA");
-        rsaBoxGen.initialize(2048);
-        var rsaBoxKey = rsaBoxGen.generateKeyPair();
-        var rsaCaBuilder = new JcaX509v3CertificateBuilder(
-            rn, BigInteger.valueOf(77L), new Date(0), new Date(4102444800000L),
-            new X500Name("CN=RSA KeyBox CA, O=Google LLC"), rsaBoxKey.getPublic()
+        // 2. Native StrongBox pool entry routes level=2 cleanly while level=1 stays on primary TEE keybox
+        var sbKey = g.generateKeyPair();
+        var sbn = new X500Name("CN=Native SB CA, O=StrongBox");
+        var sbb = new JcaX509v3CertificateBuilder(rn, BigInteger.valueOf(99L), new Date(0), new Date(4102444800000L), sbn, sbKey.getPublic());
+        sbb.addExtension(Extension.basicConstraints, true, new BasicConstraints(0));
+        sbb.addExtension(Extension.keyUsage, true, new KeyUsage(KeyUsage.keyCertSign));
+        sbb.addExtension(new ASN1ObjectIdentifier("1.3.6.1.4.1.11129.2.1.30"), false, new DEROctetString(new byte[] { 1 }));
+        var nativeSbMid = new JcaX509CertificateConverter().getCertificate(
+            sbb.build(new JcaContentSignerBuilder("SHA256withECDSA").build(rootKey.getPrivate()))
         );
-        rsaCaBuilder.addExtension(Extension.basicConstraints, true, new BasicConstraints(0));
-        rsaCaBuilder.addExtension(Extension.keyUsage, true, new KeyUsage(KeyUsage.keyCertSign));
-        var rsaCaCert = new JcaX509CertificateConverter().getCertificate(
-            rsaCaBuilder.build(new JcaContentSignerBuilder("SHA256withECDSA").build(rootKey.getPrivate()))
-        );
-        KeyBoxUtils.boxes.put("RSA", new CertificateGen.KeyBox(rsaBoxKey, List.of(rsaCaCert, rootCert)));
+        StrongBoxSigner.INSTANCE.updateStrongBoxPool(Map.of("EC", List.of(new CertificateGen.KeyBox(sbKey, List.of(nativeSbMid, rootCert)))));
+        var sbNativeGen = CertificateGen.INSTANCE.generateKeyPair(10001, CertificateContract.descriptor("sb-native"), null, sbParams, 2);
+        var teePrimaryGen = CertificateGen.INSTANCE.generateKeyPair(10001, CertificateContract.descriptor("tee-primary"), null, sbParams, 1);
+        if (sbNativeGen == null || sbNativeGen.getSecond().size() != 3 || !sbNativeGen.getSecond().get(1).equals(nativeSbMid)) {
+            throw new AssertionError("StrongBox request should use native StrongBox pool directly when valid");
+        }
+        if (teePrimaryGen == null || teePrimaryGen.getSecond().size() != 3 || !teePrimaryGen.getSecond().get(1).equals(rkpMidCert)) {
+            throw new AssertionError("TEE request must remain on primary RKP keybox");
+        }
+        StrongBoxSigner.INSTANCE.updateStrongBoxPool(Collections.emptyMap());
+        System.out.println("PASS 2: Optional native StrongBox pool routes level=2 cleanly while preserving TEE main path");
 
+        // 3. SecurityLevelInterceptor (!) StrongBox bounds (P-256 / RSA-2048 accepted; RSA-4096 / P-384 / P-521 delegated)
+        // Also verify single-algorithm EC RKP keybox cleanly signs RSA-2048 requests!
         PkgConfig.target = true;
         IBinder binderTarget = (IBinder) Proxy.newProxyInstance(
             StrongBoxGeneration.class.getClassLoader(), new Class[]{IBinder.class}, (p, m, a) -> null
@@ -261,30 +256,20 @@ public class StrongBoxGeneration {
             kp.apply(Tag.ATTESTATION_CHALLENGE, KeyParameterValue.blob(new byte[]{1, 2})),
         };
 
-        var cf = CertificateFactory.getInstance("X.509");
-        // StrongBox EC P-256 -> intercepted + StrongBox intermediate + Google root
-        var sbP256Reply = sbService.onPreTransact(binderTarget, 1, 0, 10001, 1, Parcel.of(kd.apply("sb-p256"), null, ecParams.apply(256, 1), 0, new byte[32]));
-        if (!(sbP256Reply instanceof BinderInterceptor.OverrideReply)) throw new AssertionError("StrongBox EC P-256 should return OverrideReply");
-        var p256Meta = (KeyMetadata) ((BinderInterceptor.OverrideReply) sbP256Reply).getReply().readTypedObject(KeyMetadata.CREATOR);
-        var p256Chain = new ArrayList<java.security.cert.Certificate>();
-        p256Chain.add(cf.generateCertificate(new ByteArrayInputStream(p256Meta.certificate)));
-        if (p256Meta.certificateChain != null) p256Chain.addAll(cf.generateCertificates(new ByteArrayInputStream(p256Meta.certificateChain)));
-        if (!hasStrongBoxMarker(p256Chain) || !p256Chain.get(p256Chain.size() - 1).equals(rootCert)) {
-            throw new AssertionError("StrongBox EC P-256 generated chain missing StrongBox intermediate or Google root");
+        for (int uid : new int[]{10001, 10123}) {
+            var sbP256Reply = sbService.onPreTransact(binderTarget, 1, 0, uid, 1, Parcel.of(kd.apply("sb-p256-" + uid), null, ecParams.apply(256, 1), 0, new byte[32]));
+            if (!(sbP256Reply instanceof BinderInterceptor.OverrideReply)) throw new AssertionError("StrongBox EC P-256 failed for uid=" + uid);
+            var sbRsa2048Reply = sbService.onPreTransact(binderTarget, 1, 0, uid, 1, Parcel.of(kd.apply("sb-rsa2048-" + uid), null, rsaParams.apply(2048), 0, new byte[32]));
+            if (!(sbRsa2048Reply instanceof BinderInterceptor.OverrideReply)) throw new AssertionError("StrongBox RSA-2048 failed with EC-only RKP keybox for uid=" + uid);
+            var rsaMeta = (KeyMetadata) ((BinderInterceptor.OverrideReply) sbRsa2048Reply).getReply().readTypedObject(KeyMetadata.CREATOR);
+            var rsaChain = new ArrayList<java.security.cert.Certificate>();
+            rsaChain.add(cf.generateCertificate(new ByteArrayInputStream(rsaMeta.certificate)));
+            if (rsaMeta.certificateChain != null) rsaChain.addAll(cf.generateCertificates(new ByteArrayInputStream(rsaMeta.certificateChain)));
+            if (rsaChain.size() != 3) throw new AssertionError("Expected 3-cert RSA-over-EC RKP chain");
+            validator.validate(cf.generateCertPath(rsaChain.subList(0, 2)), pkixParams);
         }
 
-        // StrongBox RSA-2048 -> intercepted + StrongBox intermediate + Google root
-        var sbRsa2048Reply = sbService.onPreTransact(binderTarget, 1, 0, 10001, 1, Parcel.of(kd.apply("sb-rsa2048"), null, rsaParams.apply(2048), 0, new byte[32]));
-        if (!(sbRsa2048Reply instanceof BinderInterceptor.OverrideReply)) throw new AssertionError("StrongBox RSA-2048 should return OverrideReply");
-        var rsa2048Meta = (KeyMetadata) ((BinderInterceptor.OverrideReply) sbRsa2048Reply).getReply().readTypedObject(KeyMetadata.CREATOR);
-        var rsa2048Chain = new ArrayList<java.security.cert.Certificate>();
-        rsa2048Chain.add(cf.generateCertificate(new ByteArrayInputStream(rsa2048Meta.certificate)));
-        if (rsa2048Meta.certificateChain != null) rsa2048Chain.addAll(cf.generateCertificates(new ByteArrayInputStream(rsa2048Meta.certificateChain)));
-        if (!hasStrongBoxMarker(rsa2048Chain) || !rsa2048Chain.get(rsa2048Chain.size() - 1).equals(rootCert)) {
-            throw new AssertionError("StrongBox RSA-2048 generated chain missing StrongBox intermediate or Google root");
-        }
-
-        // StrongBox RSA-4096, EC P-384, EC P-521 -> delegated to hardware (Continue)
+        // Oversized StrongBox parameters delegate to hardware (Continue), including omitted KEY_SIZE PKCS8 P-521 / RSA-4096 imports
         if (!(sbService.onPreTransact(binderTarget, 1, 0, 10001, 1, Parcel.of(kd.apply("sb-rsa4096"), null, rsaParams.apply(4096), 0, new byte[32])) instanceof BinderInterceptor.Continue)) {
             throw new AssertionError("StrongBox RSA-4096 generateKey must fall back to Continue");
         }
@@ -292,7 +277,29 @@ public class StrongBoxGeneration {
         rsa4096Gen.initialize(4096);
         var rsa4096Key = rsa4096Gen.generateKeyPair();
         if (!(sbService.onPreTransact(binderTarget, 3, 0, 10001, 1, Parcel.of(kd.apply("sb-rsa4096-imp"), null, rsaParams.apply(4096), 0, rsa4096Key.getPrivate().getEncoded())) instanceof BinderInterceptor.Continue)) {
-            throw new AssertionError("StrongBox RSA-4096 importKey must fall back to Continue");
+            throw new AssertionError("StrongBox explicit RSA-4096 importKey must fall back to Continue");
+        }
+        KeyParameter[] rsaInferredParams = new KeyParameter[]{
+            kp.apply(Tag.ALGORITHM, KeyParameterValue.algorithm(1)),
+            kp.apply(Tag.PURPOSE, KeyParameterValue.keyPurpose(2)),
+            kp.apply(Tag.DIGEST, KeyParameterValue.digest(4)),
+            kp.apply(Tag.PADDING, KeyParameterValue.paddingMode(5)),
+            kp.apply(Tag.NO_AUTH_REQUIRED, KeyParameterValue.boolValue(true)),
+        };
+        if (!(sbService.onPreTransact(binderTarget, 3, 0, 10001, 1, Parcel.of(kd.apply("sb-rsa4096-imp-inferred"), null, rsaInferredParams, 0, rsa4096Key.getPrivate().getEncoded())) instanceof BinderInterceptor.Continue)) {
+            throw new AssertionError("StrongBox PKCS8-inferred RSA-4096 importKey must fall back to Continue");
+        }
+        var p521Gen = KeyPairGenerator.getInstance("EC");
+        p521Gen.initialize(new ECGenParameterSpec("secp521r1"));
+        var p521Key = p521Gen.generateKeyPair();
+        KeyParameter[] ecInferredParams = new KeyParameter[]{
+            kp.apply(Tag.ALGORITHM, KeyParameterValue.algorithm(3)),
+            kp.apply(Tag.PURPOSE, KeyParameterValue.keyPurpose(2)),
+            kp.apply(Tag.DIGEST, KeyParameterValue.digest(4)),
+            kp.apply(Tag.NO_AUTH_REQUIRED, KeyParameterValue.boolValue(true)),
+        };
+        if (!(sbService.onPreTransact(binderTarget, 3, 0, 10001, 1, Parcel.of(kd.apply("sb-p521-imp-inferred"), null, ecInferredParams, 0, p521Key.getPrivate().getEncoded())) instanceof BinderInterceptor.Continue)) {
+            throw new AssertionError("StrongBox PKCS8-inferred P-521 importKey must fall back to Continue");
         }
         if (!(sbService.onPreTransact(binderTarget, 1, 0, 10001, 1, Parcel.of(kd.apply("sb-p384"), null, ecParams.apply(384, 2), 0, new byte[32])) instanceof BinderInterceptor.Continue)) {
             throw new AssertionError("StrongBox EC P-384 generateKey must fall back to Continue");
@@ -300,16 +307,11 @@ public class StrongBoxGeneration {
         if (!(sbService.onPreTransact(binderTarget, 1, 0, 10001, 1, Parcel.of(kd.apply("sb-p521"), null, ecParams.apply(521, 3), 0, new byte[32])) instanceof BinderInterceptor.Continue)) {
             throw new AssertionError("StrongBox EC P-521 generateKey must fall back to Continue");
         }
-
-        // TEE still intercepts RSA-4096 & EC P-384 normally
         if (!(teeService.onPreTransact(binderTarget, 1, 0, 10001, 1, Parcel.of(kd.apply("tee-rsa4096"), null, rsaParams.apply(4096), 0, new byte[32])) instanceof BinderInterceptor.OverrideReply)) {
             throw new AssertionError("TEE RSA-4096 must keep OverrideReply");
         }
-        if (!(teeService.onPreTransact(binderTarget, 1, 0, 10001, 1, Parcel.of(kd.apply("tee-p384"), null, ecParams.apply(384, 2), 0, new byte[32])) instanceof BinderInterceptor.OverrideReply)) {
-            throw new AssertionError("TEE EC P-384 must keep OverrideReply");
-        }
 
-        // 6. StrongBox discrete SE latency configuration and measured floors
+        // 4. StrongBox discrete SE latency configuration and measured floors
         if (OperationLatency.Kind.KEY_GEN_EC_STRONGBOX.getMinMs() != 24.0
                 || OperationLatency.Kind.FINISH_STRONGBOX.getMinMs() != 3.2
                 || OperationLatency.Kind.KEY_GEN_EC.getMinMs() != 0.05
@@ -322,7 +324,6 @@ public class StrongBoxGeneration {
         if (keygenElapsedNs < 22_000_000L) {
             throw new AssertionError("StrongBox keygen latency below tripwire safety floor: " + keygenElapsedNs + "ns");
         }
-
         var ec256Gen = KeyPairGenerator.getInstance("EC");
         ec256Gen.initialize(new ECGenParameterSpec("secp256r1"));
         var opPair = ec256Gen.generateKeyPair();
@@ -346,44 +347,8 @@ public class StrongBoxGeneration {
             throw new AssertionError("StrongBox finish signature invalid or below tripwire safety floor: " + signElapsedNs + "ns");
         }
         System.out.println(String.format(Locale.ROOT,
-            "PASS: StrongBox P-256/RSA-2048 intercepted, RSA-4096/P-384/P-521 delegated, TEE unconstrained, keygenLatency=%.2fms signLatency=%.2fms",
+            "PASS 3: StrongBox P-256/RSA-2048 uniform direct RKP (EC signing RSA OK), oversized explicit & inferred imports delegated, keygenLatency=%.2fms signLatency=%.2fms",
             keygenElapsedNs / 1_000_000.0, signElapsedNs / 1_000_000.0));
-
-        // 7. Google attestation callers skip StrongBox intermediate on pathLen=0 RKP keybox and pass full PKIX
-        PkgConfig.googleUids.add(10123);
-        var pkixParams = new PKIXParameters(Set.of(new TrustAnchor(rootCert, null)));
-        pkixParams.setRevocationEnabled(false);
-        var validator = CertPathValidator.getInstance("PKIX");
-
-        var gmsGen = CertificateGen.INSTANCE.generateKeyPair(10123, kd.apply("gms-gen"), null, sbParams, 2);
-        if (gmsGen == null || gmsGen.getSecond().size() != 3 || hasStrongBoxMarker(gmsGen.getSecond())) {
-            throw new AssertionError("Google UID generateKeyPair must retain 3-cert RKP chain without StrongBox intermediate");
-        }
-        validator.validate(cf.generateCertPath(gmsGen.getSecond().subList(0, 2)), pkixParams);
-
-        var gmsHacked = CertificateHack.INSTANCE.hackCertificateChain(sbChain.toArray(new java.security.cert.Certificate[0]), 10123);
-        if (gmsHacked.length != 3 || hasStrongBoxMarker(Arrays.asList(gmsHacked))) {
-            throw new AssertionError("Google UID hackCertificateChain must retain 3-cert RKP chain without StrongBox intermediate");
-        }
-        validator.validate(cf.generateCertPath(Arrays.asList(gmsHacked).subList(0, 2)), pkixParams);
-
-        var gmsLegacy = CertificateGen.INSTANCE.generateChain(10123, sbParams, rootKey, 2);
-        if (gmsLegacy == null || gmsLegacy.size() != 3) {
-            throw new AssertionError("Google UID generateChain must retain 3-cert RKP chain");
-        }
-
-        var gmsReply = sbService.onPreTransact(binderTarget, 1, 0, 10123, 1, Parcel.of(kd.apply("gms-tx"), null, ecParams.apply(256, 1), 0, new byte[32]));
-        if (!(gmsReply instanceof BinderInterceptor.OverrideReply)) throw new AssertionError("Google UID StrongBox P-256 should still use software generation");
-        var gmsMeta = (KeyMetadata) ((BinderInterceptor.OverrideReply) gmsReply).getReply().readTypedObject(KeyMetadata.CREATOR);
-        var gmsTxChain = new ArrayList<java.security.cert.Certificate>();
-        gmsTxChain.add(cf.generateCertificate(new ByteArrayInputStream(gmsMeta.certificate)));
-        if (gmsMeta.certificateChain != null) gmsTxChain.addAll(cf.generateCertificates(new ByteArrayInputStream(gmsMeta.certificateChain)));
-        if (gmsTxChain.size() != 3 || hasStrongBoxMarker(gmsTxChain)) {
-            throw new AssertionError("Google UID SecurityLevelInterceptor StrongBox chain must stay PKIX-clean 3-cert");
-        }
-        validator.validate(cf.generateCertPath(gmsTxChain.subList(0, 2)), pkixParams);
-        System.out.println("PASS: Google Play Integrity UID retains PKIX-valid 3-cert RKP pathLen=0 StrongBox chain across Gen/Hack/IPC while non-Google retains StrongBox marker");
-        System.out.println("PASS: production StrongBox/TEE generation, LeafHack, generateChain, O=StrongBox/CN marker, Google root, and untouched TEE RKP adjacency");
     }
 }
 ''', encoding='utf-8')

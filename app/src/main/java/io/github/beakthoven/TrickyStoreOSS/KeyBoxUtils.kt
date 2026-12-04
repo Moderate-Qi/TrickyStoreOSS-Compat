@@ -32,17 +32,53 @@ object KeyBoxUtils {
                 keyboxSnapshot = previous
                 return false
             }
+            StrongBoxSigner.updatePrimaryPool(emptyMap())
             Logger.i("Cleared keybox snapshot")
             return true
         }
 
-        val parsed = runCatching {
-            val parser =
-                XmlPullParserFactory.newInstance().newPullParser().apply {
-                    setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false)
-                    setInput(StringReader(xmlData.trim()))
-                }
-            val candidate = LinkedHashMap<String, KeyBox>()
+        val entriesByAlgo = runCatching { parseXmlDocument(xmlData) }.getOrElse {
+            Logger.e("Error loading keybox XML; previous snapshot retained (${it::class.java.simpleName})")
+            return false
+        }
+        val candidate = StrongBoxSigner.selectPrimaryByAlgo(entriesByAlgo)
+        if (isCurrent != null && !isCurrent()) return false
+        val previous = keyboxSnapshot
+        keyboxSnapshot = candidate
+        if (isCurrent != null && !isCurrent()) {
+            keyboxSnapshot = previous
+            return false
+        }
+        StrongBoxSigner.updatePrimaryPool(entriesByAlgo)
+        Logger.i("Successfully updated ${candidate.size} keyboxes (${StrongBoxSigner.describePool(entriesByAlgo)})")
+        return true
+    }
+
+    @Synchronized
+    fun readStrongBoxFromXml(xmlData: String?, isCurrent: (() -> Boolean)? = null): Boolean {
+        if (xmlData == null) {
+            if (isCurrent != null && !isCurrent()) return false
+            StrongBoxSigner.updateStrongBoxPool(emptyMap())
+            Logger.i("Cleared dedicated StrongBox keybox pool")
+            return true
+        }
+        val entriesByAlgo = runCatching { parseXmlDocument(xmlData) }.getOrElse {
+            Logger.e("Error loading dedicated StrongBox keybox XML; previous pool retained (${it::class.java.simpleName})")
+            return false
+        }
+        if (isCurrent != null && !isCurrent()) return false
+        StrongBoxSigner.updateStrongBoxPool(entriesByAlgo)
+        Logger.i("Loaded dedicated StrongBox keybox pool: ${StrongBoxSigner.describePool(entriesByAlgo)}")
+        return true
+    }
+
+    private fun parseXmlDocument(xmlData: String): Map<String, List<KeyBox>> {
+        val parser =
+            XmlPullParserFactory.newInstance().newPullParser().apply {
+                setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false)
+                setInput(StringReader(xmlData.trim()))
+            }
+        val entriesByAlgo = LinkedHashMap<String, MutableList<KeyBox>>()
             var rootSeen = false
             var rootClosed = false
             var expectedKeyboxCount: Int? = null
@@ -194,7 +230,7 @@ object KeyBoxUtils {
                                     throw XmlPullParserException("Incomplete keybox entry")
                                 }
                                 val (algorithm, keybox) = storeKeybox(keyboxAlgorithm, privateKeyText, certTexts)
-                                candidate[algorithm] = keybox
+                                entriesByAlgo.getOrPut(algorithm) { mutableListOf() }.add(keybox)
                                 keyboxKeyCount++
                                 keyCount++
                                 keyboxAlgorithm = null
@@ -224,28 +260,15 @@ object KeyBoxUtils {
                 }
                 event = parser.next()
             }
-            if (
-                !rootSeen || !rootClosed || parser.depth != 0 || keyboxOpen || keyboxAlgorithm != null ||
-                    keyCount == 0 || expectedKeyboxCount != null && expectedKeyboxCount != keyboxBlockCount
-            ) {
-                throw XmlPullParserException("Incomplete keybox document")
-            }
-            Collections.unmodifiableMap(LinkedHashMap(candidate))
+        if (
+            !rootSeen || !rootClosed || parser.depth != 0 || keyboxOpen || keyboxAlgorithm != null ||
+                keyCount == 0 || expectedKeyboxCount != null && expectedKeyboxCount != keyboxBlockCount
+        ) {
+            throw XmlPullParserException("Incomplete keybox document")
         }
-
-        val candidate = parsed.getOrElse {
-            Logger.e("Error loading keybox XML; previous snapshot retained (${it::class.java.simpleName})")
-            return false
-        }
-        if (isCurrent != null && !isCurrent()) return false
-        val previous = keyboxSnapshot
-        keyboxSnapshot = candidate
-        if (isCurrent != null && !isCurrent()) {
-            keyboxSnapshot = previous
-            return false
-        }
-        Logger.i("Successfully updated ${candidate.size} keyboxes")
-        return true
+        return Collections.unmodifiableMap(
+            entriesByAlgo.mapValuesTo(LinkedHashMap()) { Collections.unmodifiableList(ArrayList(it.value)) }
+        )
     }
 
     private fun readElementText(parser: XmlPullParser): String {
@@ -290,7 +313,7 @@ object KeyBoxUtils {
                 "rsa" -> KeyProperties.KEY_ALGORITHM_RSA
                 else -> attrAlgo?.uppercase()
             }
-        if (attrNormalized != null && !attrNormalized.equals(derived, ignoreCase = true)) {
+        if (attrNormalized != null && !attrNormalized.equals(algorithmName, ignoreCase = true)) {
             Logger.w("Keybox algorithm attribute disagrees with parsed key; using parsed key")
         }
         val certs = certTexts.map { CertificateUtils.parseCertificate(it).getOrThrow() }

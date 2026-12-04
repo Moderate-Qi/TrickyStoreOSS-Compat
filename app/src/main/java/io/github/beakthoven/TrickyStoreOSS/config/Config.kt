@@ -14,6 +14,7 @@ import android.os.ServiceManager
 import io.github.beakthoven.TrickyStoreOSS.AttestUtils.ProbeStatus
 import io.github.beakthoven.TrickyStoreOSS.AttestUtils
 import io.github.beakthoven.TrickyStoreOSS.KeyBoxUtils
+import io.github.beakthoven.TrickyStoreOSS.StrongBoxSigner
 import io.github.beakthoven.TrickyStoreOSS.interceptors.SecurityLevelInterceptor
 import io.github.beakthoven.TrickyStoreOSS.logging.Logger
 import java.io.File
@@ -66,11 +67,17 @@ object PkgConfig {
     private fun keyboxFileState(file: File): KeyboxFileState =
         KeyboxFileState(file.exists(), file.length(), file.lastModified())
 
+    private fun readKeyboxFile(file: File): Pair<KeyboxFileState, String?> {
+        val state = keyboxFileState(file)
+        val contents = if (state.exists) file.readText() else null
+        return state to contents
+    }
+
+    @Synchronized
     private fun updateKeyBox(generation: Long? = null) {
         val raw = runCatching {
             val file = File(root, KEYBOX_FILE)
-            val before = keyboxFileState(file)
-            val contents = if (before.exists) file.readText() else null
+            val (before, contents) = readKeyboxFile(file)
             val current = keyboxFileState(file)
             val isCurrent = {
                 val unchanged = runCatching {
@@ -81,25 +88,63 @@ object PkgConfig {
                 if (!unchanged && generation != null) keyboxReloadPending.set(true)
                 unchanged
             }
-            if (!isCurrent()) {
+            if (before != current || !isCurrent()) {
                 if (generation != null) keyboxReloadPending.set(true)
                 return@runCatching
             }
+            var snapshotChanged = false
             if (KeyBoxUtils.readFromXml(contents, isCurrent)) {
-                SecurityLevelInterceptor.invalidatePatchedResponses()
+                lastPrimaryState = current
+                snapshotChanged = true
             } else {
                 Logger.e("failed to update keybox; previous snapshot retained")
             }
+
+            val strongBoxFile = File(root, STRONGBOX_KEYBOX_FILE)
+            val (sbBefore, sbContents) = readKeyboxFile(strongBoxFile)
+            val sbCurrent = keyboxFileState(strongBoxFile)
+            val isSbCurrent = {
+                sbBefore == sbCurrent &&
+                    keyboxFileState(strongBoxFile) == sbCurrent &&
+                    (!sbCurrent.exists || strongBoxFile.readText() == sbContents)
+            }
+            if (isSbCurrent() && KeyBoxUtils.readStrongBoxFromXml(sbContents, isSbCurrent)) {
+                lastStrongBoxState = sbCurrent
+                snapshotChanged = true
+            }
+
+            lastFreshCheckMs = System.currentTimeMillis()
+            if (snapshotChanged) {
+                SecurityLevelInterceptor.invalidatePatchedResponses()
+            }
         }
-        raw.onFailure { Logger.e("failed to read keybox file") }
+        raw.onFailure { Logger.e("failed to read keybox file", it) }
+    }
+
+    private fun ensureKeyboxesFresh(force: Boolean) {
+        val nowMs = System.currentTimeMillis()
+        if (!force && nowMs - lastFreshCheckMs < FRESHNESS_CHECK_INTERVAL_MS) return
+        lastFreshCheckMs = nowMs
+        val changedOnDisk =
+            keyboxFileState(File(root, KEYBOX_FILE)) != lastPrimaryState ||
+                keyboxFileState(File(root, STRONGBOX_KEYBOX_FILE)) != lastStrongBoxState
+        if (force || changedOnDisk) {
+            Logger.i("Detected keybox change on disk (diskChanged=$changedOnDisk, force=$force); reloading")
+            updateKeyBox()
+        }
     }
 
     private const val CONFIG_PATH = "/data/adb/tricky_store"
     private const val TARGET_FILE = "target.txt"
     private const val KEYBOX_FILE = "keybox.xml"
+    private const val STRONGBOX_KEYBOX_FILE = "keybox_strongbox.xml"
     private const val TEE_STATUS_FILE = "tee_status"
     private const val PATCHLEVEL_FILE = "security_patch.txt"
+    private const val FRESHNESS_CHECK_INTERVAL_MS = 10_000L
     private val root = File(CONFIG_PATH)
+    @Volatile private var lastPrimaryState = KeyboxFileState(false, 0L, 0L)
+    @Volatile private var lastStrongBoxState = KeyboxFileState(false, 0L, 0L)
+    @Volatile private var lastFreshCheckMs: Long = 0L
     private val keyboxReloadExecutor = Executors.newSingleThreadExecutor { r ->
         Thread(r, "ts-keybox-reload").apply { isDaemon = true }
     }
@@ -166,7 +211,7 @@ object PkgConfig {
             }
             when (path) {
                 TARGET_FILE -> updateTargetPackages(File(root, path).takeIf { it.exists() })
-                KEYBOX_FILE -> scheduleKeyboxReload()
+                KEYBOX_FILE, STRONGBOX_KEYBOX_FILE -> scheduleKeyboxReload()
                 PATCHLEVEL_FILE -> updatePatchLevel(File(root, path).takeIf { it.exists() })
             }
         }
@@ -174,6 +219,7 @@ object PkgConfig {
 
     fun initialize() {
         root.mkdirs()
+        StrongBoxSigner.registerAuditHook { force -> ensureKeyboxesFresh(force) }
         val scope = File(root, TARGET_FILE)
         if (scope.exists()) {
             updateTargetPackages(scope)
@@ -242,17 +288,6 @@ object PkgConfig {
     fun needHack(callingUid: Int): Boolean = checkNeed(callingUid, Mode.LEAF_HACK)
 
     fun needGenerate(callingUid: Int): Boolean = checkNeed(callingUid, Mode.GENERATE)
-
-    private val pkixStrictGooglePackages = setOf(
-        "com.google.android.gms",
-        "com.android.vending",
-        "com.google.android.gsf",
-        "com.google.android.apps.walletnfcrel",
-    )
-
-    /** Keep PKIX-strict Google attestation callers on the unmodified keybox chain (e.g. pathLen=0 RKP). */
-    fun skipStrongBoxIntermediate(callingUid: Int): Boolean =
-        packagesForUid(callingUid)?.any { it in pkixStrictGooglePackages } == true
 
     @Volatile private var globalPatchLevel: CustomPatchLevel? = null
 

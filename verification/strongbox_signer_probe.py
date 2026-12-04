@@ -1,4 +1,4 @@
-"""Verify StrongBoxSigner Scheme B (pathLen>=0 & RKP CA compatibility, O=StrongBox/CN subject, caching, and rejections)."""
+"""Verify compat.18 keybox assessment and direct-signing routing (no intermediate CA insertion)."""
 from pathlib import Path
 import os
 import subprocess
@@ -9,11 +9,26 @@ build_out = Path(os.environ.get('TSOSS_BUILD_OUT', str(repo / 'verification' / '
 fixture = Path(os.environ.get('TSOSS_VERIFY_ROOT', str(build_out))) / ('strongbox-signer-' + str(time.time_ns()))
 fixture.mkdir(parents=True, exist_ok=True)
 
-stub = fixture / 'CertificateGen.kt'
+stub = fixture / 'Stubs.kt'
 stub.write_text('''package io.github.beakthoven.TrickyStoreOSS
+
 import java.security.KeyPair
 import java.security.cert.Certificate
-object CertificateGen { data class KeyBox(val keyPair: KeyPair, val certificates: List<Certificate>) }
+
+object CertificateGen {
+    data class KeyBox(val keyPair: KeyPair, val certificates: List<Certificate>)
+}
+''', encoding='utf-8')
+
+logger_stub = fixture / 'Logger.kt'
+logger_stub.write_text('''package io.github.beakthoven.TrickyStoreOSS.logging
+
+object Logger {
+    fun d(msg: String) = Unit
+    fun i(msg: String) = Unit
+    fun w(msg: String) = Unit
+    fun e(msg: String, t: Throwable? = null) = Unit
+}
 ''', encoding='utf-8')
 
 test = fixture / 'Main.kt'
@@ -22,10 +37,6 @@ test.write_text('''package io.github.beakthoven.TrickyStoreOSS
 import java.math.BigInteger
 import java.security.KeyPair
 import java.security.KeyPairGenerator
-import java.security.cert.CertPathValidator
-import java.security.cert.CertificateFactory
-import java.security.cert.PKIXParameters
-import java.security.cert.TrustAnchor
 import java.security.cert.X509Certificate
 import java.util.Date
 import javax.security.auth.x500.X500Principal
@@ -33,6 +44,7 @@ import org.bouncycastle.asn1.ASN1ObjectIdentifier
 import org.bouncycastle.asn1.DEROctetString
 import org.bouncycastle.asn1.x500.X500Name
 import org.bouncycastle.asn1.x500.style.BCStyle
+import org.bouncycastle.asn1.x500.style.IETFUtils
 import org.bouncycastle.asn1.x509.BasicConstraints
 import org.bouncycastle.asn1.x509.Extension
 import org.bouncycastle.asn1.x509.KeyUsage
@@ -40,31 +52,28 @@ import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter
 import org.bouncycastle.cert.jcajce.JcaX509v3CertificateBuilder
 import org.bouncycastle.operator.jcajce.JcaContentSignerBuilder
 
-private fun hasStrongBoxText(cert: X509Certificate): Boolean =
-    X500Name.getInstance(cert.subjectX500Principal.encoded).toString().contains("STRONGBOX", ignoreCase = true)
-
-private fun hasStrongBoxOrg(cert: X509Certificate): Boolean =
-    X500Name.getInstance(cert.subjectX500Principal.encoded).getRDNs(BCStyle.O).any {
-        it.first.value.toString().equals("STRONGBOX", ignoreCase = true)
-    }
-
 fun main() {
     val ecGen = KeyPairGenerator.getInstance("EC").apply { initialize(256) }
     val rsaGen = KeyPairGenerator.getInstance("RSA").apply { initialize(2048) }
     val rootKey = ecGen.generateKeyPair()
-    val caName = X500Principal("CN=Google Factory CA, O=Google LLC")
+    val past = Date(0L)
+    val future = Date(4102444800000L)
+    val expired = Date(1577836800000L)
 
     fun makeCert(
-        issuerName: X500Principal = caName,
-        subjectName: X500Principal = caName,
-        signerKey: KeyPair = rootKey,
-        subjectKey: KeyPair = rootKey,
+        issuerName: X500Principal,
+        subjectName: X500Principal,
+        signerKey: KeyPair,
+        subjectKey: KeyPair,
         caPathLen: Int,
         keyUsage: Int? = KeyUsage.keyCertSign,
         rkp: Boolean = false,
+        notBefore: Date = past,
+        notAfter: Date = future,
     ): X509Certificate {
         val b = JcaX509v3CertificateBuilder(
-            issuerName, BigInteger.ONE, Date(0), Date(4102444800000L), subjectName, subjectKey.public,
+            issuerName, BigInteger.valueOf(subjectName.hashCode().toLong() and 0x7fffffffL + 1L),
+            notBefore, notAfter, subjectName, subjectKey.public,
         )
         if (caPathLen >= 0) b.addExtension(Extension.basicConstraints, true, BasicConstraints(caPathLen))
         if (keyUsage != null) b.addExtension(Extension.keyUsage, true, KeyUsage(keyUsage))
@@ -75,114 +84,100 @@ fun main() {
         )
     }
 
-    // 1. Unrestricted / pathLen>=1 CA -> valid PKIX + Duck O=StrongBox + contains("StrongBox")
-    val parent2 = makeCert(caPathLen = 2)
-    val box2 = CertificateGen.KeyBox(rootKey, listOf(parent2))
-    val signed2 = checkNotNull(StrongBoxSigner.signingKey(box2))
-    val mid2 = signed2.third[0] as X509Certificate
-    check(hasStrongBoxText(mid2) && hasStrongBoxOrg(mid2))
-    mid2.verify(parent2.publicKey)
-    check(mid2.basicConstraints == 0 && mid2.keyUsage[5])
-    check(mid2.getExtensionValue(Extension.subjectKeyIdentifier.id) != null)
-    check(mid2.getExtensionValue(Extension.authorityKeyIdentifier.id) != null)
-    val leafKey = ecGen.generateKeyPair()
-    val leaf2 = JcaX509CertificateConverter().getCertificate(
-        JcaX509v3CertificateBuilder(
-            mid2.subjectX500Principal, BigInteger.TWO, Date(0), Date(4102444800000L), X500Principal("CN=Leaf"), leafKey.public,
-        ).build(JcaContentSignerBuilder("SHA256withECDSA").build(signed2.first.private)),
-    )
-    leaf2.verify(mid2.publicKey)
-    val path2 = CertificateFactory.getInstance("X.509").generateCertPath(listOf(leaf2, mid2))
-    CertPathValidator.getInstance("PKIX").validate(path2, PKIXParameters(setOf(TrustAnchor(parent2, null))).apply { isRevocationEnabled = false })
-    println("PASS 1: pathLen>=1 CA produces PKIX-valid StrongBox intermediate with CN+O marker")
-
-    // 2. Same keybox reuses cached StrongBox intermediate; new keybox produces new intermediate
-    val cached2 = checkNotNull(StrongBoxSigner.signingKey(box2))
-    check(cached2.first === signed2.first && cached2.third[0] === mid2)
-    val otherKey = ecGen.generateKeyPair()
-    val otherParent = makeCert(signerKey = otherKey, subjectKey = otherKey, caPathLen = 1)
-    val otherSigned = checkNotNull(StrongBoxSigner.signingKey(CertificateGen.KeyBox(otherKey, listOf(otherParent))))
-    check(otherSigned.first !== signed2.first && otherSigned.third[0] !== mid2)
-    println("PASS 2: StrongBoxSigner caches per-keybox intermediate and invalidates on keybox change")
-
-    // 3. Scheme B: RKP extension + pathLen=0 CA (with parent root) retains root anchor & valid signatures
-    val rkpRoot = makeCert(subjectName = X500Principal("CN=Key Attestation CA1, O=Google LLC"), caPathLen = 2)
-    val rkpKey = ecGen.generateKeyPair()
-    val rkpCa0 = makeCert(
-        issuerName = rkpRoot.subjectX500Principal,
-        subjectName = X500Principal("CN=Droid CA2, O=Google LLC"),
-        signerKey = rootKey,
-        subjectKey = rkpKey,
+    val rkpRootName = X500Principal("C=US, O=Google LLC, OU=Android, CN=Key Attestation CA1")
+    val rkpRoot = makeCert(rkpRootName, rkpRootName, rootKey, rootKey, caPathLen = 3)
+    val teeAkKey = ecGen.generateKeyPair()
+    val teeAk = makeCert(
+        rkpRootName,
+        X500Principal("CN=takr55-leaf, O=TEE"),
+        rootKey,
+        teeAkKey,
         caPathLen = 0,
         rkp = true,
     )
-    val rkpSigned = checkNotNull(StrongBoxSigner.signingKey(CertificateGen.KeyBox(rkpKey, listOf(rkpCa0, rkpRoot))))
-    val rkpMid = rkpSigned.third[0] as X509Certificate
-    check(hasStrongBoxText(rkpMid) && hasStrongBoxOrg(rkpMid))
-    check(rkpSigned.third.size == 3 && rkpSigned.third.last() === rkpRoot)
-    rkpMid.verify(rkpCa0.publicKey)
-    rkpCa0.verify(rkpRoot.publicKey)
-    check(rkpMid.getExtensionValue(Extension.subjectKeyIdentifier.id) != null)
-    check(rkpMid.getExtensionValue(Extension.authorityKeyIdentifier.id) != null)
-    println("PASS 3: RKP + pathLen=0 CA produces verifiable StrongBox intermediate while keeping Google root anchor")
+    val validRkpTeeBox = CertificateGen.KeyBox(teeAkKey, listOf(teeAk, rkpRoot))
 
-    // 3b. RKP + pathLen=2 CA produces StrongBox intermediate with SKI/AKI and passes full PKIX path validation
-    val rkpKey2 = ecGen.generateKeyPair()
-    val rkpCa2 = makeCert(
-        issuerName = rkpRoot.subjectX500Principal,
-        subjectName = X500Principal("CN=Droid CA2 PathLen2, O=Google LLC"),
-        signerKey = rootKey,
-        subjectKey = rkpKey2,
-        caPathLen = 2,
+    // 1. Valid RKP TEE keybox classifies as VALID_TEE and never inserts intermediate CAs
+    val p1 = StrongBoxSigner.inspectKeyBox(validRkpTeeBox)
+    check(p1.tier == StrongBoxKeyBoxTier.VALID_TEE && p1.validNow && p1.chainIntact && p1.hasRkp && !p1.hasStrongBoxMarker) {
+        "Unexpected TEE profile: $p1"
+    }
+    StrongBoxSigner.updatePrimaryPool(mapOf("EC" to listOf(validRkpTeeBox)))
+    StrongBoxSigner.updateStrongBoxPool(emptyMap())
+    val resolvedSb = checkNotNull(StrongBoxSigner.resolveKeybox("EC", 2, emptyMap()))
+    check(resolvedSb.keybox === validRkpTeeBox && resolvedSb.keybox.certificates.size == 2) {
+        "StrongBox must route directly to valid primary RKP keybox without extra intermediate CA"
+    }
+    println("PASS 1: RKP TEE keybox inspected as VALID_TEE and routed directly without intermediate CA insertion")
+
+    // 2. Expired legacy factory keybox is strictly outranked by valid RKP keybox in multi-keybox pool
+    val legacyFactoryRootName = X500Principal("CN=Google Factory Root, SERIALNUMBER=f92009e853b6b045")
+    val legacyKey = rsaGen.generateKeyPair()
+    val legacyRoot = makeCert(legacyFactoryRootName, legacyFactoryRootName, legacyKey, legacyKey, caPathLen = 2, notAfter = expired)
+    val legacyCaKey = rsaGen.generateKeyPair()
+    val legacyCa = makeCert(legacyFactoryRootName, X500Principal("CN=Factory Intermediate, O=TEE"), legacyKey, legacyCaKey, caPathLen = 0, notAfter = expired)
+    val expiredLegacyBox = CertificateGen.KeyBox(legacyCaKey, listOf(legacyCa, legacyRoot))
+    val pLegacy = StrongBoxSigner.inspectKeyBox(expiredLegacyBox)
+    check(pLegacy.tier == StrongBoxKeyBoxTier.EXPIRED_LEGACY_FACTORY && !pLegacy.validNow && pLegacy.chainIntact) {
+        "Unexpected expired legacy profile: $pLegacy"
+    }
+    // Simulate broken last-entry override bug test: expired box placed AFTER valid box
+    val multiPrimary = mapOf(
+        "EC" to listOf(validRkpTeeBox, expiredLegacyBox),
+        "RSA" to listOf(expiredLegacyBox),
+    )
+    StrongBoxSigner.updatePrimaryPool(multiPrimary)
+    val primarySelected = StrongBoxSigner.selectPrimaryByAlgo(multiPrimary)
+    check(primarySelected["EC"] === validRkpTeeBox) { "Valid RKP EC keybox must outrank expired entry" }
+    val rsaFallback = checkNotNull(StrongBoxSigner.resolveKeybox("RSA", 1, primarySelected))
+    check(rsaFallback.keybox === validRkpTeeBox) { "Valid RKP keybox must beat expired RSA entry" }
+    println("PASS 2: Multi-keybox selector prioritizes valid intact RKP keyboxes over expired/legacy entries")
+
+    // 3. Native StrongBox keybox is preferred ONLY for StrongBox requests when intact and valid
+    val sbAkKey = ecGen.generateKeyPair()
+    val sbAk = makeCert(
+        rkpRootName,
+        X500Principal("CN=sb-native, O=StrongBox"),
+        rootKey,
+        sbAkKey,
+        caPathLen = 0,
         rkp = true,
     )
-    val rkpSigned2 = checkNotNull(StrongBoxSigner.signingKey(CertificateGen.KeyBox(rkpKey2, listOf(rkpCa2, rkpRoot))))
-    val rkpMid2 = rkpSigned2.third[0] as X509Certificate
-    check(rkpMid2.basicConstraints == 0 && rkpMid2.keyUsage[5])
-    check(rkpMid2.getExtensionValue(Extension.subjectKeyIdentifier.id) != null)
-    check(rkpMid2.getExtensionValue(Extension.authorityKeyIdentifier.id) != null)
-    val rkpLeafKey2 = ecGen.generateKeyPair()
-    val nowMs = System.currentTimeMillis()
-    val rkpLeaf2 = JcaX509CertificateConverter().getCertificate(
-        JcaX509v3CertificateBuilder(
-            rkpMid2.subjectX500Principal,
-            BigInteger.valueOf(999L),
-            Date(nowMs - 60_000L),
-            Date(nowMs + 86_400_000L),
-            X500Principal("CN=Android Keystore Key"),
-            rkpLeafKey2.public,
-        )
-            .addExtension(Extension.basicConstraints, true, BasicConstraints(false))
-            .addExtension(Extension.keyUsage, true, KeyUsage(KeyUsage.digitalSignature))
-            .build(JcaContentSignerBuilder("SHA256withECDSA").build(rkpSigned2.first.private)),
-    )
-    val cf = CertificateFactory.getInstance("X.509")
-    val certPath = cf.generateCertPath(listOf(rkpLeaf2, rkpMid2, rkpCa2))
-    val pkix = PKIXParameters(setOf(TrustAnchor(rkpRoot, null))).apply { isRevocationEnabled = false }
-    CertPathValidator.getInstance("PKIX").validate(certPath, pkix)
-    println("PASS 3b: RKP + pathLen=2 CA passes full PKIX CertPathValidator with SKI/AKI")
+    val nativeSbBox = CertificateGen.KeyBox(sbAkKey, listOf(sbAk, rkpRoot))
+    val pNativeSb = StrongBoxSigner.inspectKeyBox(nativeSbBox)
+    check(pNativeSb.tier == StrongBoxKeyBoxTier.NATIVE_STRONGBOX && pNativeSb.isQualifiedStrongBox) {
+        "Unexpected native StrongBox profile: $pNativeSb"
+    }
+    // Put native StrongBox + valid TEE in same primary pool -> TEE path still picks TEE!
+    val combinedPrimary = mapOf("EC" to listOf(nativeSbBox, validRkpTeeBox))
+    val combinedSelected = StrongBoxSigner.selectPrimaryByAlgo(combinedPrimary)
+    check(combinedSelected["EC"] === validRkpTeeBox) { "Primary TEE path must prefer non-StrongBox TEE box" }
+    StrongBoxSigner.updatePrimaryPool(mapOf("EC" to listOf(validRkpTeeBox)))
+    StrongBoxSigner.updateStrongBoxPool(mapOf("EC" to listOf(nativeSbBox)))
+    val chosenForSb = checkNotNull(StrongBoxSigner.resolveKeybox("RSA", 2, combinedSelected))
+    check(chosenForSb.keybox === nativeSbBox && chosenForSb.source == StrongBoxKeyBoxSource.MANUAL_STRONGBOX) {
+        "StrongBox request must prefer dedicated native StrongBox keybox"
+    }
+    val chosenForTee = checkNotNull(StrongBoxSigner.resolveKeybox("EC", 1, combinedSelected))
+    check(chosenForTee.keybox === validRkpTeeBox && chosenForTee.source == StrongBoxKeyBoxSource.PRIMARY) {
+        "TEE request must keep primary TEE keybox"
+    }
+    // Expired/broken manual StrongBox box falls back cleanly to valid RKP primary box
+    val expiredSb = makeCert(rkpRootName, X500Principal("CN=expired-sb, O=StrongBox"), rootKey, sbAkKey, caPathLen = 0, rkp = true, notAfter = expired)
+    StrongBoxSigner.updateStrongBoxPool(mapOf("EC" to listOf(CertificateGen.KeyBox(sbAkKey, listOf(expiredSb, rkpRoot)))))
+    val sbFallback = checkNotNull(StrongBoxSigner.resolveKeybox("EC", 2, mapOf("EC" to validRkpTeeBox)))
+    check(sbFallback.keybox === validRkpTeeBox && sbFallback.source == StrongBoxKeyBoxSource.PRIMARY) {
+        "Expired manual StrongBox box must fall back cleanly to valid RKP primary"
+    }
+    println("PASS 3: Native StrongBox priority, TEE separation, and expired StrongBox safe fallback verified")
 
-    // 4. RSA CA keybox also signs EC StrongBox intermediate properly
-    val rsaRootKey = rsaGen.generateKeyPair()
-    val rsaParent = makeCert(signerKey = rsaRootKey, subjectKey = rsaRootKey, caPathLen = 0)
-    val rsaSigned = checkNotNull(StrongBoxSigner.signingKey(CertificateGen.KeyBox(rsaRootKey, listOf(rsaParent))))
-    (rsaSigned.third[0] as X509Certificate).verify(rsaParent.publicKey)
-    check(hasStrongBoxText(rsaSigned.third[0] as X509Certificate))
-    println("PASS 4: RSA pathLen=0 CA signs StrongBox intermediate cleanly")
-
-    // 5. Existing StrongBox intermediate is reused without stacking another; single StrongBox-named root still gets intermediate
-    val existing = StrongBoxSigner.signingKey(CertificateGen.KeyBox(signed2.first, signed2.third))!!
-    check(existing.first === signed2.first && existing.third.size == signed2.third.size)
-    val sbNamedRoot = makeCert(subjectName = X500Principal("CN=StrongBox Root CA"), caPathLen = 1)
-    val sbRootSigned = checkNotNull(StrongBoxSigner.signingKey(CertificateGen.KeyBox(rootKey, listOf(sbNamedRoot))))
-    check(sbRootSigned.third.size == 2)
-    println("PASS 5: existing intermediate preserved without double-nesting; single root still gains intermediate")
-
-    // 6. Rejections: non-CA (-1), keyUsage forbids keyCertSign, mismatched keypair
-    check(StrongBoxSigner.signingKey(CertificateGen.KeyBox(rootKey, listOf(makeCert(caPathLen = -1)))) == null)
-    check(StrongBoxSigner.signingKey(CertificateGen.KeyBox(rootKey, listOf(makeCert(caPathLen = 1, keyUsage = KeyUsage.digitalSignature)))) == null)
-    check(StrongBoxSigner.signingKey(CertificateGen.KeyBox(ecGen.generateKeyPair(), listOf(parent2))) == null)
-    println("PASS 6: non-CA, non-certSign keyUsage, and mismatched keypair rejected")
+    // 4. Rejections: non-CA (-1), keyUsage without keyCertSign, mismatched keypair, broken signature/issuer continuity
+    check(StrongBoxSigner.inspectKeyBox(CertificateGen.KeyBox(rootKey, listOf(makeCert(rkpRootName, rkpRootName, rootKey, rootKey, caPathLen = -1)))).tier == StrongBoxKeyBoxTier.UNSUPPORTED)
+    check(StrongBoxSigner.inspectKeyBox(CertificateGen.KeyBox(rootKey, listOf(makeCert(rkpRootName, rkpRootName, rootKey, rootKey, caPathLen = 1, keyUsage = KeyUsage.digitalSignature)))).tier == StrongBoxKeyBoxTier.UNSUPPORTED)
+    check(StrongBoxSigner.inspectKeyBox(CertificateGen.KeyBox(ecGen.generateKeyPair(), listOf(teeAk, rkpRoot))).tier == StrongBoxKeyBoxTier.UNSUPPORTED)
+    val fakeSigned = makeCert(rkpRootName, X500Principal("CN=fake, O=TEE"), ecGen.generateKeyPair(), teeAkKey, caPathLen = 0, rkp = true)
+    check(StrongBoxSigner.inspectKeyBox(CertificateGen.KeyBox(teeAkKey, listOf(fakeSigned, rkpRoot))).tier == StrongBoxKeyBoxTier.UNSUPPORTED)
+    println("PASS 4: non-CA, non-certSign keyUsage, mismatched keypair, and broken chain signature rejected")
 }
 ''', encoding='utf-8')
 
@@ -204,6 +199,6 @@ signer = repo / 'app/src/main/java/io/github/beakthoven/TrickyStoreOSS/StrongBox
 
 subprocess.run([str(java), '-cp', os.pathsep.join(map(str, deps)), 'org.jetbrains.kotlin.cli.jvm.K2JVMCompiler',
                 '-no-stdlib', '-no-reflect', '-classpath', cp, '-d', str(classes),
-                str(signer), str(stub), str(test)], check=True)
+                str(signer), str(stub), str(logger_stub), str(test)], check=True)
 subprocess.run([str(java), '-cp', os.pathsep.join(map(str, [classes, stdlib, *bc])),
                 'io.github.beakthoven.TrickyStoreOSS.MainKt'], check=True)

@@ -90,7 +90,6 @@ public final class PkgConfig {
  public android.content.pm.IPackageManager getPm(){ return pm; }
  public boolean needGenerate(int uid){ return generateUids.contains(uid); }
  public boolean needHack(int uid){ return hackUids.contains(uid); }
- public boolean skipStrongBoxIntermediate(int uid){ return googleUids.contains(uid); }
  public boolean hasPermissionForUid(int uid, String perm){ return false; }
 }
 ''',

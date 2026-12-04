@@ -1,5 +1,16 @@
 # 增强更新记录
 
+## v3.1.0-199-compat.18
+
+基于 `v3.1.0-199-compat.16`（上游底包维持 `dda5277d10b948ba6bec362252ec41f8bbbd9f97`），清理早期围绕 StrongBox 的中间 CA 插层与包名分流，并增强多 Keybox 有效性筛选与密钥盒热重载可靠性：
+
+- **移除 StrongBox 中间 CA 插层，全链路直签真实 RKP / 原生 StrongBox 密钥盒**：彻底移除 `StrongBoxSigner` 中往普通 TEE 密钥盒下方伪造插入 `O=StrongBox` 中间 CA 的逻辑，消除新版 Duck Detector 对 `.30` RKP 链插入额外中间 CA 触发的 `policy hard / 已篡改` 判定。保留原生真 StrongBox 密钥盒（`keybox_strongbox.xml` 或多条目 `keybox.xml` 中自带有效 `StrongBox` 主题且证书链连续未过期）的优先识别与直签能力；未配置原生 StrongBox 密钥盒时统一直接回落有效主 RKP 密钥盒直签标准链。
+- **取消 Google 与非 Google 应用区别对待**：移除 `PkgConfig.pkixStrictGooglePackages` 与 `skipStrongBoxIntermediate` 分流逻辑，Google 生态应用（GMS / Play Store / Wallet）与所有第三方应用执行完全一致的直签链规范。
+- **增强 Keybox 解析筛选与代码缺陷修复**：支持解析同一 XML 内多组 `<Keybox>` 并按证书链签名连续性、当前有效期与算法匹配度自动择优，防止过期或断链盒覆盖有效真 RKP 盒，并修复 `ecdsa` 算法属性与 `EC` 规范化名比对引起的误报日志告警；补充 `/data/adb/tricky_store/keybox_strongbox.xml` 监听与 10 秒磁盘状态兜底巡检（不自动生成或写入冗余备份文件）；提前拦截 `importKey` 下 StrongBox 显式超规参数，并加固 `CertificateHack` 摘要名称提取兜底。
+- **完整保留既有核心兼容性与行为修复**：完整继承 `compat.10 ~ compat.16` 在 `!` 模式生成/导入、`UsageTracker` 限次精确扣减、跨 UID `KEY_ID` 授权（`异常 K`）、硬件委托 `ATTEST_KEY` 保护（`异常 D`）、StrongBox 能力边界与分挑战延迟分布（`异常 T`/`D`）上的全部验证成果；底层原生组件与启动脚本零改动。
+
+增强维护：Moderate-Qi，2026-12-04。
+
 ## v3.1.0-199-compat.16
 
 基于 `v3.1.0-199-compat.15`（上游底包维持 `dda5277d10b948ba6bec362252ec41f8bbbd9f97`），针对 `KeyStore Killer 1.5` 触发的跨应用读取（`异常 K`）、委托签名破坏（`异常 D`）及生成/操作时序偏差（`异常 T`/`D`）实施 Kotlin 拦截层最小修复，同时完整保留 `compat.15` 对 Duck Detector、春秋检测、TEE 检测 demo 77 项、Trust Attestor 1.5 与 Google Play Integrity 三绿的既有效果。

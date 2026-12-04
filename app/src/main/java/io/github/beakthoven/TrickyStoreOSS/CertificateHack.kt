@@ -36,6 +36,7 @@ object CertificateHack {
     data class KeyIdentifier(val alias: String, val uid: Int)
 
     val leafAlgorithms = ConcurrentHashMap<KeyIdentifier, String>()
+    private val leafCaChains = ConcurrentHashMap<KeyIdentifier, ByteArray>()
 
     fun patchAuthorizations(authorizations: Array<Authorization>?, uid: Int): Array<Authorization>? {
         if (authorizations == null) return null
@@ -84,6 +85,7 @@ object CertificateHack {
 
     fun clearLeafAlgorithms() {
         leafAlgorithms.clear()
+        leafCaChains.clear()
     }
 
     private fun hackLeaf(certificateChain: Array<Certificate>, uid: Int): Array<Certificate> {
@@ -106,13 +108,13 @@ object CertificateHack {
         }
 
         val algorithm = leaf.publicKey.algorithm
+        val attestLevel = runCatching { ASN1Enumerated.getInstance(encodables[1]).value.toInt() }.getOrDefault(1)
+        val keymasterLevel = runCatching { ASN1Enumerated.getInstance(encodables[3]).value.toInt() }.getOrDefault(1)
+        val securityLevel = if (attestLevel == 2 || keymasterLevel == 2) 2 else 1
         val keybox =
-            KeyBoxUtils.keyboxes[algorithm]
-                ?: KeyBoxUtils.keyboxes.entries.firstOrNull()?.value
+            StrongBoxSigner.resolveKeybox(algorithm, securityLevel, KeyBoxUtils.keyboxes)?.keybox
                 ?: throw UnsupportedOperationException("No keybox for algorithm: $algorithm")
-        val strongBox = runCatching { ASN1Enumerated.getInstance(encodables[1]).value.toInt() == 2 }.getOrDefault(false)
-        val signing = (if (strongBox && !PkgConfig.skipStrongBoxIntermediate(uid)) StrongBoxSigner.signingKey(keybox) else null)
-            ?: Triple(keybox.keyPair, X509CertificateHolder(keybox.certificates[0].encoded).subject, keybox.certificates)
+        val signing = Triple(keybox.keyPair, X509CertificateHolder(keybox.certificates[0].encoded).subject, keybox.certificates)
         val certs = LinkedList(signing.third)
         val builder =
             X509v3CertificateBuilder(
@@ -127,7 +129,11 @@ object CertificateHack {
         leafHolder.extensions.extensionOIDs.forEach { oid ->
             if (oid.id != ATTESTATION_OID.id) builder.addExtension(leafHolder.getExtension(oid))
         }
-        val leafDigest = leaf.sigAlgName.substringBefore("with", "SHA256")
+        val rawDigest = leaf.sigAlgName.substringBefore("with", "").uppercase()
+        val leafDigest = when (rawDigest) {
+            "SHA256", "SHA384", "SHA512" -> rawDigest
+            else -> "SHA256"
+        }
         val keyboxSignerAlgo =
             when (signing.first.private) {
                 is java.security.interfaces.ECPrivateKey -> "ECDSA"
@@ -161,13 +167,15 @@ object CertificateHack {
     fun hackCACertificateChain(caList: ByteArray?, alias: String, uid: Int): ByteArray {
         if (caList == null) throw UnsupportedOperationException("CA list is null!")
         return try {
-            val algorithm =
-                leafAlgorithms.remove(KeyIdentifier(alias, uid))
-                    ?: throw UnsupportedOperationException("No algorithm found for key ($alias, $uid)")
+            val keyId = KeyIdentifier(alias, uid)
+            val cachedCaChain = leafCaChains.remove(keyId)
+            val algorithm = leafAlgorithms.remove(keyId)
+            if (cachedCaChain != null) return cachedCaChain
+            val resolvedAlgo = algorithm
+                ?: throw UnsupportedOperationException("No algorithm found for key ($alias, $uid)")
             val keybox =
-                KeyBoxUtils.keyboxes[algorithm]
-                    ?: KeyBoxUtils.keyboxes.entries.firstOrNull()?.value
-                    ?: throw UnsupportedOperationException("Unsupported algorithm: $algorithm")
+                StrongBoxSigner.resolveKeybox(resolvedAlgo, 1, KeyBoxUtils.keyboxes)?.keybox
+                    ?: throw UnsupportedOperationException("Unsupported algorithm: $resolvedAlgo")
             CertificateUtils.run { keybox.certificates.toByteArray() } ?: caList
         } catch (t: Throwable) {
             Logger.e("Failed to hack CA certificate chain", t)
@@ -182,8 +190,12 @@ object CertificateHack {
                 CertificateUtils.certificateFactory.generateCertificate(ByteArrayInputStream(certificate))
                     as X509Certificate
             if (leaf.getExtensionValue(ATTESTATION_OID.id) == null) return certificate
-            leafAlgorithms[KeyIdentifier(alias, uid)] = leaf.publicKey.algorithm
+            val keyId = KeyIdentifier(alias, uid)
+            leafAlgorithms[keyId] = leaf.publicKey.algorithm
             val hacked = hackLeaf(arrayOf(leaf), uid)
+            if (hacked.size > 1) {
+                CertificateUtils.run { hacked.drop(1).toByteArray() }?.let { leafCaChains[keyId] = it }
+            }
             hacked[0].encoded
         } catch (t: Throwable) {
             Logger.e("Failed to hack user certificate", t)

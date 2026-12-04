@@ -43,8 +43,8 @@ android {
         applicationId = "io.github.beakthoven.TrickyStoreOSS"
         minSdk = 29
         targetSdk = 37
-        versionCode = 215
-        versionName = "v3.1.0-199-compat.16"
+        versionCode = 217
+        versionName = "v3.1.0-199-compat.18"
 
         externalNativeBuild {
             cmake {

@@ -31,7 +31,8 @@ public final class SQLiteDatabase implements java.io.Closeable { public interfac
  public Cursor rawQuery(String q,String[] args){if(!q.contains("namespace = ?")||!q.contains("key_type = 0")||!q.contains("state = 1"))throw new AssertionError("live CLIENT APP owner filter");var rows=aliases.getOrDefault(args[0],List.of());return new Cursor(){int i=-1;public boolean moveToNext(){return ++i<rows.size();}public String getString(int n){return rows.get(i);}public void close(){cursors++;}};}
  public void close(){closes++;}
 }''')
-source=BASE.parent/'trustattestor-v15/source/android/dex/src/main/java/com/lingqing/trustattestor/KeystoreStatePlaneEvidence.java'
+ref_dir=BASE/'reference/TrustAttestor-v1.5'
+source=(ref_dir if ref_dir.exists() else BASE.parent/'trustattestor-v15/source/android/dex/src/main/java/com/lingqing/trustattestor')/'KeystoreStatePlaneEvidence.java'
 put(TEST,'com/lingqing/trustattestor/KeystoreStatePlaneEvidence.java',source.read_text(encoding='utf-8'))
 put(TEST,'com/lingqing/trustattestor/InventoryProbe.java',r'''package com.lingqing.trustattestor;
 import android.os.*;import android.system.keystore2.*;import android.database.sqlite.SQLiteDatabase;

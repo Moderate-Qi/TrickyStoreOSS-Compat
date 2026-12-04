@@ -20,7 +20,8 @@ put(CORE,'android/os/SystemProperties.java','''package android.os;public class S
  public static java.util.Map<String,String> values=new java.util.HashMap<>();
  public static String get(String k,String d){return values.getOrDefault(k,d);}public static void set(String k,String v){values.put(k,v);}
 }''')
-source=BASE.parent/'trustattestor-v15/source/android/dex/src/main/java/com/lingqing/trustattestor'
+ref_dir=BASE/'reference/TrustAttestor-v1.5'
+source=ref_dir if ref_dir.exists() else BASE.parent/'trustattestor-v15/source/android/dex/src/main/java/com/lingqing/trustattestor'
 put(TEST,'com/lingqing/trustattestor/AttestationStateEvidence.java',(source/'AttestationStateEvidence.java').read_text(encoding='utf-8'))
 # Keep the original patch-level decision methods verbatim; only Android I/O carriers are supplied.
 text=(source/'KeyAttestation.java').read_text(encoding='utf-8')

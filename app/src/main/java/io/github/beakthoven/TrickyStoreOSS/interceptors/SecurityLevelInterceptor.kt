@@ -555,6 +555,12 @@ class SecurityLevelInterceptor(private val original: IKeystoreSecurityLevel, pri
                     return errorReply(it, "ATTEST_KEY must be exclusive")
                 }
                 if (!softwareAsymmetricPurposesSupported(kgp)) return@runCatching null
+                val mayInferKeySizeFromPkcs8 =
+                    (kgp.algorithm == Algorithm.RSA && kgp.keySize == 0) ||
+                        (kgp.algorithm == Algorithm.EC && kgp.keySize == 0 && kgp.ecCurveName == null)
+                if (!mayInferKeySizeFromPkcs8 && !softwareStrongBoxSupported(level, kgp)) {
+                    return@runCatching null
+                }
                 val pair = CertificateGen.importAsymmetricKey(callingUid, descriptor, kgp, keyData, level)
                     ?: return@runCatching null
                 if (!softwareStrongBoxSupported(level, kgp)) return@runCatching null

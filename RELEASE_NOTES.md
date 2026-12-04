@@ -1,8 +1,18 @@
-# TS-OSS 199 兼容增强版 · v3.1.0-199-compat.16
+# TS-OSS 199 兼容增强版 · v3.1.0-199-compat.18
 
-下载文件：`TSOSS-3.1.0-199-compat.16-arm64.zip`
+下载文件：`TSOSS-3.1.0-199-compat.18-arm64.zip`
 
-以 TS-OSS 199（`dda5277`）及 `v3.1.0-199-compat.15` 为基础，新增针对 `KeyStore Killer 1.5` 跨应用读取（`异常 K`）、委托证明改签破坏（`异常 D`）与生成/操作耗时摇奖波动（`异常 T`/`D`）的最小 Kotlin 层修复；在不改 native 与系统配置的前提下，兼顾 `KeyStore Killer 1.5`、Duck Detector、春秋检测、TEE 检测 demo 77 项、Trust Attestor 1.5 与 Google Play Integrity 三绿。配合现有 keybox 和目标应用列表使用，覆盖更新继续沿用原配置。
+以 TS-OSS 199（`dda5277`）及 `v3.1.0-199-compat.16` 为基础，彻底移除早期围绕 StrongBox 的中间 CA 插层与 Google/非 Google 应用分流逻辑，统一使用有效真 RKP（或原生 StrongBox）密钥盒直签标准证书链，解决最新版 Duck Detector 对额外插层触发的 `policy hard / 已篡改` 判定；同时完整保留 `compat.10 ~ compat.16` 在 Google Play Integrity、KeyStore Killer 1.5、Trust Attestor 1.5、春秋检测及 TEE 检测 demo 77 项上的全部兼容性与行为修复。覆盖更新继续沿用原有 `keybox.xml` 与 `target.txt`。
+
+## v3.1.0-199-compat.18 修复与清理
+
+- **彻底取消 StrongBox 假中间 CA 插层，全链路合规直签**：移除在非 StrongBox 密钥盒下额外插入 `O=StrongBox` 中间 CA 的旧机制，保持标准 `.30` Google RKP 直签链结构（如 5 级 RKP 链），不再触发“AK 到目标之间存在多余中间 CA”的篡改判定。若额外配置了有效且未过期的原生 StrongBox 密钥盒（`keybox_strongbox.xml` 或多 `<Keybox>` `keybox.xml` 中原生含 `StrongBox` 主题），自动识别并直接直出真 StrongBox 链；否则统一直接使用当前有效真 RKP 主盒。
+- **Google 与非 Google 应用完全一视同仁**：移除 `skipStrongBoxIntermediate` 等针对 Google 系包名的特殊跳过分流，所有调用方走完全统一的标准直签链路。
+- **多盒择优、导入边界与稳定性修复**：
+  - 同一 `keybox.xml` 存在多组 `<Keybox>` 时按“签名连续 + 当前在有效期内 + 算法匹配”择优，避免过期或断链条目覆盖有效 RKP 密钥，同步修复 `<Key algorithm="ecdsa">` 加载时的误报日志告警；同时支持 `keybox.xml` 与可选 `keybox_strongbox.xml` 10 秒磁盘热重检（无自动写盘副作用）。
+  - 在 `importKey` 路径前置校验 StrongBox 显式超规参数（`RSA != 2048` / 非 `P-256` 曲线），并与导入后校验配合将超规请求准确交还真实 StrongBox HAL。
+  - 加固 `CertificateHack` 提取原证书签名摘要的白名单兜底（仅接受 `SHA256`/`SHA384`/`SHA512`，其余安全回落 `SHA256`）。
+- **底层原生组件与启动脚本不变**：沿用经实机验证的 `libTrickyStoreOSS.so`、`libinject.so`、`daemon`、`post-fs-data.sh`、`service.sh`、`customize.sh` 及 `sepolicy.rule`。
 
 ## v3.1.0-199-compat.16 修复内容
 

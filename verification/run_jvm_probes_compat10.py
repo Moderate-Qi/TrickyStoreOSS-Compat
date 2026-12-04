@@ -2,8 +2,8 @@ from pathlib import Path
 import subprocess, os, json
 
 BASE=Path(__file__).resolve().parent
-RUN=Path('C:/1_generation_temp_50_runs/tee-ta-20261101')
-ROOT=Path('C:/1_generation_temp_50_runs/tee-ta-20261101/jvm-probes-compat10')
+RUN=Path(os.environ.get('TSOSS_BUILD_OUT', 'C:/1_generation_temp_50_runs/tee-ta-20261101'))
+ROOT=Path(os.environ.get('TSOSS_VERIFY_ROOT', str(RUN)))/'jvm-probes-compat10'
 CORE=ROOT/'core'; DISK=ROOT/'memory-store'; TEST=ROOT/'tests'
 for p in (CORE,DISK,TEST): p.mkdir(parents=True,exist_ok=True)
 JAVA=Path('C:/Users/PS/Documents/Playground/XHS_Downloader_Android/jdk-21/jdk-21.0.12.1+1/bin')
@@ -60,7 +60,6 @@ put(CORE,'io/github/beakthoven/TrickyStoreOSS/config/PkgConfig.java','''package 
 public final class PkgConfig {
  public static final PkgConfig INSTANCE=new PkgConfig();
  public android.content.pm.IPackageManager getPm(){return null;}
- public boolean skipStrongBoxIntermediate(int uid){return false;}
 }''')
 put(DISK,'io/github/beakthoven/TrickyStoreOSS/PersistenceManager.java','''package io.github.beakthoven.TrickyStoreOSS;
 public final class PersistenceManager {
@@ -141,7 +140,7 @@ public class SevenProbes {
   state.consumeUsage(key,counted);ok(state.getUsageRemaining().get(key)==1,"2 to 1");ok(response.metadata.authorizations[0].keyParameter.value.getInteger()==1,"metadata updated");
   PersistenceManager.succeeds=false;error(4,()->state.consumeUsage(key,counted));ok(state.getUsageRemaining().get(key)==1,"failed persistence restores counter");ok(response.metadata.authorizations[0].keyParameter.value.getInteger()==1,"failed persistence restores metadata");
   PersistenceManager.succeeds=true;state.consumeUsage(key,counted);ok(!state.getKeys().containsKey(key)&&!state.getKeysByNspace().containsKey(123L),"retired alias and key ID");ok(PersistenceManager.retired==1,"one retirement");pass("g 2-to-1 count, persistence failure rollback, exhausted key retirement");
-  KeyGenParameters replacement=ec(4);replacement.setUsageCountLimit(2);state.getKeys().put(key,new SecurityLevelInterceptor.Info(kp,null,response,replacement));state.getUsageRemaining().put(key,2);state.consumeUsage(key,counted);ok(state.getUsageRemaining().get(key)==2&&PersistenceManager.retired==1,"old operation preserves replacement counter and key");
+  KeyGenParameters replacement=ec(4);replacement.setUsageCountLimit(2);state.getKeys().put(key,new SecurityLevelInterceptor.Info(kp,null,response,replacement));state.getUsageRemaining().put(key,2);error(-56,()->state.consumeUsage(key,counted));ok(state.getUsageRemaining().get(key)==2&&PersistenceManager.retired==1,"old operation fails -56 and preserves replacement counter and key");
   System.out.println("PASS replacement-key usage isolation");
   System.out.println("GROUPS="+groups+"; device IPC/hardware tests pending");
  }

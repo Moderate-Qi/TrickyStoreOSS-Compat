@@ -2,8 +2,8 @@ from pathlib import Path
 import os, subprocess, sys
 
 BASE = Path(__file__).resolve().parent
-RUN = Path('C:/1_generation_temp_50_runs/tee-ta-20261101')
-ROOT = RUN / 'luna-certificate-contract'
+RUN = Path(os.environ.get('TSOSS_BUILD_OUT', 'C:/1_generation_temp_50_runs/tee-ta-20261101'))
+ROOT = Path(os.environ.get('TSOSS_VERIFY_ROOT', str(RUN))) / 'luna-certificate-contract'
 CORE = ROOT / 'core'
 TEST = ROOT / 'tests'
 for p in (CORE, TEST):
@@ -65,7 +65,6 @@ public final class PkgConfig {
    return null;
   });
  public android.content.pm.IPackageManager getPm(){return pm;}
- public boolean skipStrongBoxIntermediate(int uid){return false;}
 }''')
 put(TEST, 'CertificateContract.java', '''
 import java.security.*;
@@ -142,7 +141,7 @@ def run(args):
 if __name__ == '__main__':
     if run([JAVA/'javac.exe', '-encoding', 'UTF-8', '-cp', CP, '-d', CORE, *CORE.rglob('*.java')]).returncode:
         sys.exit(2)
-    old = BASE/'jvm-probes'
+    old = Path(os.environ.get('TSOSS_JVM_PROBES_BASE', str(BASE)))/'jvm-probes'
     runtime = os.pathsep.join(map(str, [CORE, old/'core', old/'memory-store', CP]))
     if run([JAVA/'javac.exe', '-encoding', 'UTF-8', '-cp', runtime, '-d', TEST, TEST/'CertificateContract.java']).returncode:
         sys.exit(2)
